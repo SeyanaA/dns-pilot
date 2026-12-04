@@ -126,6 +126,111 @@ std::vector<std::string> SystemDns::detectUpstreams() {
     return out;
 }
 
+TakeoverState SystemDns::state(const std::vector<TakeoverBackup> &backup) {
+    TakeoverState st;
+    for (auto &a : adapters()) {
+        if (!a.up) continue;
+        if (a.hasIpv4) {
+            st.expected++;
+            for (auto &ip : a.dns4)
+                if (util::isLoopbackHost(ip)) {
+                    st.taken++;
+                    break;
+                }
+        }
+        bool want6 = false;
+        for (auto &b : backup)
+            if (b.family == "ipv6" && b.alias == a.alias) want6 = true;
+        if (want6 && (a.hasIpv6 || !a.dns6.empty())) {
+            st.expected6++;
+            for (auto &ip : a.dns6)
+                if (util::isLoopbackHost(ip)) {
+                    st.taken6++;
+                    break;
+                }
+        }
+    }
+    return st;
+}
+
+static bool hasLoopback4(const AdapterInfo &a) {
+    for (auto &ip : a.dns4)
+        if (util::isLoopbackHost(ip)) return true;
+    return false;
+}
+
+static bool hasLoopback6(const AdapterInfo &a) {
+    for (auto &ip : a.dns6)
+        if (util::isLoopbackHost(ip)) return true;
+    return false;
+}
+
+// 为某网卡补充备份条目（只补缺失项，绝不覆盖已有备份）。
+// 已接管但备份缺失时，无法得知原 DNS，按 DHCP 记录以便恢复时改为自动获取。
+static void ensureBackupEntry(std::vector<TakeoverBackup> &backup, const AdapterInfo &a,
+                              const std::string &family) {
+    for (auto &b : backup)
+        if (b.alias == a.alias && b.family == family) return;
+    TakeoverBackup b;
+    b.alias = a.alias;
+    b.family = family;
+    b.mode = (family == "ipv6") ? a.mode6 : a.mode4;
+    const std::vector<std::string> &st = (family == "ipv6") ? a.static6 : a.static4;
+    for (auto &s : st)
+        if (!util::isLoopbackHost(s)) b.servers.push_back(s);
+    if (b.mode == "static" && b.servers.empty()) b.mode = "dhcp";
+    backup.push_back(b);
+    util::logWarn("接管备份缺失，已补充 " + a.alias + " " + family + "：" + b.mode);
+}
+
+bool SystemDns::repair(std::vector<TakeoverBackup> &backup, bool takeIpv6, TakeoverResult &res) {
+    res = TakeoverResult();
+    if (!util::isAdmin()) {
+        res.message = "需要管理员权限才能修复系统 DNS 接管";
+        return false;
+    }
+    auto list = adapters();
+    int expected = 0, okCount = 0;
+    for (auto &a : list) {
+        if (!a.up || !a.hasIpv4 || a.alias.empty()) continue;
+        expected++;
+        bool ok = true;
+        // 先补备份（已接管但备份缺失时按 DHCP 兜底），再检查是否需要改指本机
+        ensureBackupEntry(backup, a, "ipv4");
+        if (!hasLoopback4(a)) {
+            std::string err;
+            std::wstring cmd = L"interface ipv4 set dnsservers name=\"" + util::w(a.alias) +
+                               L"\" static 127.0.0.1 primary validate=no";
+            if (!runNetsh(cmd, err)) {
+                res.errors.push_back(a.alias + " IPv4: " + err);
+                ok = false;
+            }
+        }
+        if (ok && takeIpv6 && (a.hasIpv6 || !a.dns6.empty())) {
+            ensureBackupEntry(backup, a, "ipv6");
+            if (!hasLoopback6(a)) {
+                std::string err;
+                std::wstring cmd = L"interface ipv6 set dnsservers name=\"" + util::w(a.alias) +
+                                   L"\" static ::1 primary validate=no";
+                if (!runNetsh(cmd, err)) {
+                    res.errors.push_back(a.alias + " IPv6: " + err);
+                    ok = false;
+                }
+            }
+        }
+        if (ok) okCount++;
+    }
+    flushDns();
+    if (expected == 0) {
+        res.message = "没有可接管的网卡";
+        return false;
+    }
+    res.ok = (okCount == expected);
+    res.message = res.ok ? ("已修复/确认 " + std::to_string(okCount) + " 项网卡 DNS 接管")
+                         : ("修复完成 " + std::to_string(okCount) + "/" + std::to_string(expected) + " 项");
+    return res.ok;
+}
+
 bool SystemDns::apply(bool takeIpv6, std::vector<TakeoverBackup> &backup, TakeoverResult &res) {
     backup.clear();
     res = TakeoverResult();

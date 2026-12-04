@@ -1,7 +1,10 @@
 #include "proxy.h"
 
+#include "activity.h"
+
 #include <algorithm>
 #include <cstring>
+#include <string>
 #include <vector>
 
 static bool pSendAll(SOCKET s, const void *data, size_t len) {
@@ -41,6 +44,23 @@ static void relay(SOCKET a, SOCKET b) {
     std::thread t([a, b] { pump(a, b); });
     pump(b, a);
     t.join();
+}
+
+static std::string pRuleText(const std::string &type, const std::string &match) {
+    if (type == "domain") return "domain:" + match;
+    if (type == "app") return "app:" + match;
+    if (type == "direct") return "直连";
+    return "默认";
+}
+
+static std::string pJoinIps(const std::vector<std::string> &ips) {
+    std::string out;
+    for (size_t i = 0; i < ips.size() && i < 4; i++) {
+        if (!out.empty()) out += ",";
+        out += ips[i];
+    }
+    if (ips.size() > 4) out += ",...";
+    return out.empty() ? "-" : out;
 }
 
 static SOCKET connectWithTimeout(const std::string &ip, uint16_t port, int timeoutMs) {
@@ -202,16 +222,28 @@ void Proxy::handleClient(SOCKET client, int family, uint16_t peerPort) {
 }
 
 bool Proxy::doSocks5(SOCKET client, const std::string &exe, uint32_t pid) {
+    uint64_t t0 = util::nowMs();
+    std::string who = exe.empty() ? "未知" : exe;
     uint8_t hdr[2];
-    if (!pRecvAll(client, hdr, 2) || hdr[0] != 5) return false;
+    if (!pRecvAll(client, hdr, 2) || hdr[0] != 5) {
+        activity::warn("代理", "SOCKS5 握手失败 进程=" + who + " pid=" + std::to_string(pid));
+        return false;
+    }
     std::vector<uint8_t> methods(hdr[1]);
-    if (!hdr[1] || !pRecvAll(client, methods.data(), methods.size())) return false;
+    if (!hdr[1] || !pRecvAll(client, methods.data(), methods.size())) {
+        activity::warn("代理", "SOCKS5 方法协商失败 进程=" + who + " pid=" + std::to_string(pid));
+        return false;
+    }
     uint8_t sel[2] = {5, 0};  // 无认证
     if (!pSendAll(client, sel, 2)) return false;
 
     uint8_t req[4];
-    if (!pRecvAll(client, req, 4) || req[0] != 5) return false;
+    if (!pRecvAll(client, req, 4) || req[0] != 5) {
+        activity::warn("代理", "SOCKS5 请求无效 进程=" + who + " pid=" + std::to_string(pid));
+        return false;
+    }
     if (req[1] != 1) {  // 只支持 CONNECT
+        activity::warn("代理", "SOCKS5 不支持的命令 进程=" + who + " cmd=" + std::to_string((int)req[1]));
         socks5Reply(client, 7, INVALID_SOCKET);
         return false;
     }
@@ -241,6 +273,7 @@ bool Proxy::doSocks5(SOCKET client, const std::string &exe, uint32_t pid) {
         InetNtopA(AF_INET6, &sa.sin6_addr, buf, sizeof(buf));
         host = buf;
     } else {
+        activity::warn("代理", "SOCKS5 地址类型无效 进程=" + who + " atyp=" + std::to_string((int)req[3]));
         socks5Reply(client, 8, INVALID_SOCKET);
         return false;
     }
@@ -248,23 +281,35 @@ bool Proxy::doSocks5(SOCKET client, const std::string &exe, uint32_t pid) {
     if (!pRecvAll(client, pbuf, 2)) return false;
     uint16_t port = (uint16_t)((pbuf[0] << 8) | pbuf[1]);
     if (port == 0) {
+        activity::warn("代理", "SOCKS5 目标端口无效 进程=" + who + " 目标=" + host);
         socks5Reply(client, 1, INVALID_SOCKET);
         return false;
     }
 
     std::vector<std::string> ips;
+    ResolveResult rr;
     sockaddr_storage tmp{};
     socklen_t tmplen = 0;
     if (util::makeSockaddr(host, 0, tmp, tmplen)) {
         ips.push_back(host);
+        rr.profileName = "直连";
+        rr.ruleType = "direct";
+        rr.status = "ok";
     } else {
-        auto r = engine_.resolveForHost(host, exe, pid, 1);
-        if (r.status != "ok" || r.ips.empty()) {
-            util::logInfo("代理解析失败 " + exe + " -> " + host + " (" + r.status + ")");
+        rr = engine_.resolveForHost(host, exe, pid, 1);
+        if (rr.status != "ok" || rr.ips.empty()) {
+            activity::warn("代理", "SOCKS5 解析失败 进程=" + who + " pid=" + std::to_string(pid) +
+                                      " 目标=" + host + ":" + std::to_string(port) +
+                                      " 配置=" + (rr.profileName.empty() ? "-" : rr.profileName) +
+                                      " 上游=" + (rr.upstream.empty() ? "-" : rr.upstream) +
+                                      " 规则=" + pRuleText(rr.ruleType, rr.ruleMatch) +
+                                      " 结果=" + rr.status +
+                                      " 耗时=" + std::to_string((int)(util::nowMs() - t0)) + "ms");
+            util::logInfo("代理解析失败 " + exe + " -> " + host + " (" + rr.status + ")");
             socks5Reply(client, 4, INVALID_SOCKET);
             return false;
         }
-        ips = r.ips;
+        ips = rr.ips;
     }
 
     SOCKET remote = INVALID_SOCKET;
@@ -273,17 +318,35 @@ bool Proxy::doSocks5(SOCKET client, const std::string &exe, uint32_t pid) {
         if (remote != INVALID_SOCKET) break;
     }
     if (remote == INVALID_SOCKET) {
+        activity::warn("代理", "SOCKS5 连接失败 进程=" + who + " pid=" + std::to_string(pid) +
+                                  " 目标=" + host + ":" + std::to_string(port) +
+                                  " 配置=" + (rr.profileName.empty() ? "-" : rr.profileName) +
+                                  " 上游=" + (rr.upstream.empty() ? "-" : rr.upstream) +
+                                  " 地址=" + pJoinIps(ips) +
+                                  " 耗时=" + std::to_string((int)(util::nowMs() - t0)) + "ms");
         socks5Reply(client, 5, INVALID_SOCKET);
         return false;
     }
     socks5Reply(client, 0, remote);
+    activity::info("代理", "SOCKS5 已连接 进程=" + who + " pid=" + std::to_string(pid) +
+                              " 目标=" + host + ":" + std::to_string(port) +
+                              " 配置=" + (rr.profileName.empty() ? "-" : rr.profileName) +
+                              " 上游=" + (rr.upstream.empty() ? "-" : rr.upstream) +
+                              " 规则=" + pRuleText(rr.ruleType, rr.ruleMatch) +
+                              " 解析=" + std::to_string((int)rr.latencyMs) +
+                              "ms 建立=" + std::to_string((int)(util::nowMs() - t0)) + "ms");
     util::logDebug("SOCKS5 " + exe + " -> " + host + ":" + std::to_string(port));
     relay(client, remote);
     closesocket(remote);
+    activity::info("代理", "SOCKS5 结束 进程=" + who + " 目标=" + host + ":" +
+                              std::to_string(port) +
+                              " 时长=" + std::to_string((int)(util::nowMs() - t0)) + "ms");
     return true;
 }
 
 bool Proxy::doHttpConnect(SOCKET client, const std::string &exe, uint32_t pid) {
+    uint64_t t0 = util::nowMs();
+    std::string who = exe.empty() ? "未知" : exe;
     std::string req;
     char buf[2048];
     while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
@@ -295,6 +358,7 @@ bool Proxy::doHttpConnect(SOCKET client, const std::string &exe, uint32_t pid) {
     std::string first = lineEnd == std::string::npos ? req : req.substr(0, lineEnd);
     // CONNECT host:port HTTP/1.1
     if (first.size() < 12 || first.compare(0, 8, "CONNECT ") != 0) {
+        activity::warn("代理", "HTTP CONNECT 请求无效 进程=" + who + " pid=" + std::to_string(pid));
         const char *msg =
             "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain; charset=utf-8\r\n"
             "Content-Length: 96\r\nConnection: close\r\n\r\n"
@@ -310,7 +374,10 @@ bool Proxy::doHttpConnect(SOCKET client, const std::string &exe, uint32_t pid) {
     uint16_t port = 443;
     if (!target.empty() && target[0] == '[') {
         size_t close = target.find(']');
-        if (close == std::string::npos) return false;
+        if (close == std::string::npos) {
+            activity::warn("代理", "HTTP CONNECT 目标无效 进程=" + who + " 目标=" + target);
+            return false;
+        }
         host = target.substr(1, close - 1);
         if (close + 1 < target.size() && target[close + 1] == ':')
             port = (uint16_t)atoi(target.c_str() + close + 2);
@@ -322,26 +389,38 @@ bool Proxy::doHttpConnect(SOCKET client, const std::string &exe, uint32_t pid) {
         } else host = target;
     }
     if (host.empty() || port == 0) {
+        activity::warn("代理", "HTTP CONNECT 目标无效 进程=" + who + " 目标=" + target);
         const char *msg = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         pSendAll(client, msg, strlen(msg));
         return false;
     }
 
     std::vector<std::string> ips;
+    ResolveResult rr;
     sockaddr_storage tmp{};
     socklen_t tmplen = 0;
     if (util::makeSockaddr(host, 0, tmp, tmplen)) {
         ips.push_back(host);
+        rr.profileName = "直连";
+        rr.ruleType = "direct";
+        rr.status = "ok";
     } else {
-        auto r = engine_.resolveForHost(host, exe, pid, 1);
-        if (r.status != "ok" || r.ips.empty()) {
+        rr = engine_.resolveForHost(host, exe, pid, 1);
+        if (rr.status != "ok" || rr.ips.empty()) {
+            activity::warn("代理", "HTTP CONNECT 解析失败 进程=" + who + " pid=" + std::to_string(pid) +
+                                      " 目标=" + host + ":" + std::to_string(port) +
+                                      " 配置=" + (rr.profileName.empty() ? "-" : rr.profileName) +
+                                      " 上游=" + (rr.upstream.empty() ? "-" : rr.upstream) +
+                                      " 规则=" + pRuleText(rr.ruleType, rr.ruleMatch) +
+                                      " 结果=" + rr.status +
+                                      " 耗时=" + std::to_string((int)(util::nowMs() - t0)) + "ms");
             const char *msg =
                 "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\n"
                 "Content-Length: 24\r\nConnection: close\r\n\r\nDNS Pilot: 域名解析失败\n";
             pSendAll(client, msg, strlen(msg));
             return false;
         }
-        ips = r.ips;
+        ips = rr.ips;
     }
 
     SOCKET remote = INVALID_SOCKET;
@@ -350,14 +429,30 @@ bool Proxy::doHttpConnect(SOCKET client, const std::string &exe, uint32_t pid) {
         if (remote != INVALID_SOCKET) break;
     }
     if (remote == INVALID_SOCKET) {
+        activity::warn("代理", "HTTP CONNECT 连接失败 进程=" + who + " pid=" + std::to_string(pid) +
+                                  " 目标=" + host + ":" + std::to_string(port) +
+                                  " 配置=" + (rr.profileName.empty() ? "-" : rr.profileName) +
+                                  " 上游=" + (rr.upstream.empty() ? "-" : rr.upstream) +
+                                  " 地址=" + pJoinIps(ips) +
+                                  " 耗时=" + std::to_string((int)(util::nowMs() - t0)) + "ms");
         const char *msg = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         pSendAll(client, msg, strlen(msg));
         return false;
     }
     const char *ok = "HTTP/1.1 200 Connection Established\r\nProxy-Agent: DNS-Pilot\r\n\r\n";
     pSendAll(client, ok, strlen(ok));
+    activity::info("代理", "HTTP CONNECT 已连接 进程=" + who + " pid=" + std::to_string(pid) +
+                              " 目标=" + host + ":" + std::to_string(port) +
+                              " 配置=" + (rr.profileName.empty() ? "-" : rr.profileName) +
+                              " 上游=" + (rr.upstream.empty() ? "-" : rr.upstream) +
+                              " 规则=" + pRuleText(rr.ruleType, rr.ruleMatch) +
+                              " 解析=" + std::to_string((int)rr.latencyMs) +
+                              "ms 建立=" + std::to_string((int)(util::nowMs() - t0)) + "ms");
     util::logDebug("HTTP " + exe + " -> " + host + ":" + std::to_string(port));
     relay(client, remote);
     closesocket(remote);
+    activity::info("代理", "HTTP CONNECT 结束 进程=" + who + " 目标=" + host + ":" +
+                              std::to_string(port) +
+                              " 时长=" + std::to_string((int)(util::nowMs() - t0)) + "ms");
     return true;
 }

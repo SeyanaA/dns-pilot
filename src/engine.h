@@ -20,6 +20,7 @@ struct UpstreamResult {
     std::string server;
     std::string status = "timeout";
     uint16_t rcode = 0;
+    bool fallback = false;  // 由默认配置的服务器应答（仅应用规则 fail-open）
 };
 
 struct ResolveResult {
@@ -53,9 +54,10 @@ class Engine {
     void applyRuntimeSettings();
     size_t cacheSize() const { return cache_.size(); }
 
-    ResolveResult lookupPacket(const std::vector<uint8_t> &query, const std::string &profileId, bool useCache);
+    ResolveResult lookupPacket(const std::vector<uint8_t> &query, const std::string &profileId, bool useCache,
+                               bool allowFallback = false);
     ResolveResult lookupName(const std::string &domain, uint16_t qtype, const std::string &profileId,
-                             bool useCache);
+                             bool useCache, bool allowFallback = false);
     ResolveResult resolveForHost(const std::string &host, const std::string &exe, uint32_t pid, uint16_t qtype);
     ResolveResult resolveTest(const std::string &domain, const std::string &profileId);
 
@@ -65,12 +67,15 @@ class Engine {
     void handleTcpClient(SOCKET client, int family);
     std::vector<uint8_t> handleQuery(const std::vector<uint8_t> &query, const std::string &clientExe,
                                      uint32_t pid, const char *source);
-    UpstreamResult forward(const std::vector<uint8_t> &query, const Profile &p, int timeoutMs);
+    UpstreamResult forward(const std::vector<uint8_t> &query, const Profile &p, int timeoutMs,
+                           const Profile *fallback);
     void emitDnsEvent(const DnsQuestion &q, const ProfileChoice &choice, const ResolveResult &r,
                       const std::string &exe, uint32_t pid);
     std::string profileNameOf(const std::string &id) const;
-    void markServer(const std::string &server, bool ok);
-    std::vector<std::string> orderedServers(const std::vector<std::string> &servers);
+    // 同一上游服务器的失败日志限流：60 秒内最多一条
+    bool noteUpstreamWarn(const std::string &server);
+    // 规则 fail-open 日志限流：同一配置 60 秒内只提示一次
+    bool noteFallback(const std::string &profileId);
 
     ConfigStore &cfg_;
     Stats &stats_;
@@ -84,12 +89,9 @@ class Engine {
     uint16_t port_ = 53;
     std::string listen_ = "127.0.0.1";
 
-    // 上游健康：失败次数与冷却截止时间，避免每查都等死服务器
-    struct ServerHealth {
-        int fails = 0;
-        uint64_t retryAt = 0;
-    };
+    // 日志限流状态；不参与服务器排序（排序会把内网域名错发给公共 DNS）
     std::mutex healthMu_;
-    std::unordered_map<std::string, ServerHealth> health_;
+    std::unordered_map<std::string, uint64_t> upstreamWarnAt_;
+    std::unordered_map<std::string, uint64_t> fallbackWarnAt_;
 };
 

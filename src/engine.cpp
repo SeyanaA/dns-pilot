@@ -1,5 +1,7 @@
 #include "engine.h"
 
+#include "activity.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -413,27 +415,22 @@ std::string Engine::profileNameOf(const std::string &id) const {
     return cfg_.profileById(id, p) ? p.name : id;
 }
 
-void Engine::markServer(const std::string &server, bool ok) {
-    std::lock_guard<std::mutex> g(healthMu_);
-    if (ok) {
-        health_.erase(server);
-        return;
-    }
-    auto &h = health_[server];
-    h.fails++;
-    uint64_t penalty = (uint64_t)std::min(30000, 5000 * h.fails);
-    h.retryAt = util::nowMs() + penalty;
-}
-
-std::vector<std::string> Engine::orderedServers(const std::vector<std::string> &servers) {
-    std::vector<std::string> out = servers;
+bool Engine::noteUpstreamWarn(const std::string &server) {
     std::lock_guard<std::mutex> g(healthMu_);
     uint64_t now = util::nowMs();
-    std::stable_partition(out.begin(), out.end(), [&](const std::string &s) {
-        auto it = health_.find(s);
-        return it == health_.end() || it->second.retryAt <= now;
-    });
-    return out;
+    auto it = upstreamWarnAt_.find(server);
+    if (it != upstreamWarnAt_.end() && now - it->second < 60000) return false;
+    upstreamWarnAt_[server] = now;
+    return true;
+}
+
+bool Engine::noteFallback(const std::string &profileId) {
+    std::lock_guard<std::mutex> g(healthMu_);
+    uint64_t now = util::nowMs();
+    auto it = fallbackWarnAt_.find(profileId);
+    if (it != fallbackWarnAt_.end() && now - it->second < 60000) return false;
+    fallbackWarnAt_[profileId] = now;
+    return true;
 }
 
 void Engine::emitDnsEvent(const DnsQuestion &q, const ProfileChoice &choice, const ResolveResult &r,
@@ -454,6 +451,15 @@ void Engine::emitDnsEvent(const DnsQuestion &q, const ProfileChoice &choice, con
     e.latencyMs = r.latencyMs;
     e.cached = r.cached;
     stats_.add(e);
+    if (e.status == "timeout" || e.status == "servfail" || e.status == "error") {
+        std::string rule = choice.ruleType == "none" ? "默认"
+                                                      : choice.ruleType + ":" + choice.ruleMatch;
+        activity::warn("DNS", "解析异常 进程=" + e.client + " 域名=" + q.name +
+                                  " 类型=" + dnsTypeName(q.qtype) + " 配置=" + e.profileName +
+                                  " 上游=" + (e.upstream.empty() ? "-" : e.upstream) +
+                                  " 规则=" + rule + " 结果=" + e.status +
+                                  " 延迟=" + std::to_string((int)e.latencyMs) + "ms");
+    }
     util::logDebug(std::string("DNS ") + e.client + " " + q.name + " " + dnsTypeName(q.qtype) + " -> " +
                    (r.cached ? "cache" : r.upstream) + " " + r.status + " " +
                    std::to_string((int)r.latencyMs) + "ms");
@@ -477,7 +483,8 @@ std::vector<uint8_t> Engine::handleQuery(const std::vector<uint8_t> &query, cons
     if (!dnsParseQuestion(query.data(), query.size(), q)) return buildError(query, 1);
 
     ProfileChoice choice = cfg_.chooseProfile(q.name, clientExe);
-    ResolveResult r = lookupPacket(query, choice.profileId, true);
+    // 只有应用规则允许失败回退默认配置；域名规则明确绑定的服务器不回退，避免内网域名外泄
+    ResolveResult r = lookupPacket(query, choice.profileId, true, choice.ruleType == "app");
     if (r.pkt.empty()) {
         r.profileId = choice.profileId;
         r.profileName = profileNameOf(choice.profileId);
@@ -491,59 +498,219 @@ std::vector<uint8_t> Engine::handleQuery(const std::vector<uint8_t> &query, cons
     return resp;
 }
 
-UpstreamResult Engine::forward(const std::vector<uint8_t> &query, const Profile &p, int timeoutMs) {
+UpstreamResult Engine::forward(const std::vector<uint8_t> &query, const Profile &p, int timeoutMs,
+                               const Profile *fallback) {
     UpstreamResult out;
-    std::vector<std::string> servers = p.servers;
-    if (p.strategy == "only" && servers.size() > 1) servers.resize(1);
-    if (servers.empty()) { out.status = "error"; return out; }
+    DnsQuestion dq;
+    bool haveQ = dnsParseQuestion(query.data(), query.size(), dq);
+    const std::string qname = haveQ ? dq.name : "?";
 
-    std::vector<uint8_t> lastPkt;
-    std::string lastServer, lastStatus = "timeout";
-    for (auto &s : orderedServers(servers)) {
-        std::string host;
-        uint16_t port = 53;
-        if (!util::parseServer(s, host, port)) continue;
-        if (util::isLoopbackHost(host) && port == port_) continue;
+    struct Endpoint {
+        std::string server;
         sockaddr_storage ss{};
         socklen_t slen = 0;
-        if (!util::makeSockaddr(host, port, ss, slen)) continue;
+        bool fallback = false;
+    };
+    std::vector<Endpoint> eps;
+    auto addEndpoint = [&](const std::string &s, bool fb) {
+        if (s.empty()) return;
+        for (auto &e : eps)
+            if (e.server == s) return;
+        std::string host;
+        uint16_t port = 53;
+        if (!util::parseServer(s, host, port)) return;
+        // 防止把查询发给本机监听地址形成环；本机监听端口由 port_ 决定
+        if (util::isLoopbackHost(host) && port == port_) return;
+        sockaddr_storage ss{};
+        socklen_t slen = 0;
+        if (!util::makeSockaddr(host, port, ss, slen)) return;
+        eps.push_back(Endpoint{s, ss, slen, fb});
+    };
+    size_t primaryCount = p.servers.size();
+    if (p.strategy == "only" && primaryCount > 1) primaryCount = 1;
+    for (size_t i = 0; i < primaryCount; ++i) addEndpoint(p.servers[i], false);
+    if (fallback)
+        for (auto &s : fallback->servers) addEndpoint(s, true);
+    if (eps.empty()) { out.status = "error"; return out; }
 
-        std::vector<uint8_t> q2 = query;
-        uint16_t id = util::randU16();
-        dnsSetId(q2.data(), q2.size(), id);
-        std::vector<uint8_t> resp;
-        bool got = udpQuery(ss, slen, q2, id, timeoutMs, resp);
-        DnsMeta meta{};
-        bool valid = got && dnsAnalyze(resp.data(), resp.size(), meta) && meta.isResponse;
-        if (valid && meta.truncated) {
-            std::vector<uint8_t> resp2;
-            if (tcpQuery(ss, slen, q2, id, timeoutMs, resp2)) {
-                DnsMeta meta2{};
-                if (dnsAnalyze(resp2.data(), resp2.size(), meta2) && meta2.isResponse && !meta2.truncated) {
-                    resp = std::move(resp2);
-                    meta = meta2;
+    struct Probe {
+        SOCKET sock = INVALID_SOCKET;
+        size_t epIndex = 0;
+        uint16_t id = 0;
+        std::vector<uint8_t> query;
+        int retries = 0;
+        uint64_t nextRetry = 0;
+        bool active = false;
+    };
+    std::vector<Probe> probes(eps.size());
+    auto startOne = [&](size_t i, uint64_t now) {
+        Probe &pr = probes[i];
+        pr.epIndex = i;
+        pr.sock = socket(((const sockaddr *)&eps[i].ss)->sa_family, SOCK_DGRAM, IPPROTO_UDP);
+        if (pr.sock == INVALID_SOCKET) return;
+        pr.query = query;
+        pr.id = util::randU16();
+        dnsSetId(pr.query.data(), pr.query.size(), pr.id);
+        int n = sendto(pr.sock, (const char *)pr.query.data(), (int)pr.query.size(), 0,
+                       (const sockaddr *)&eps[i].ss, eps[i].slen);
+        if (n != (int)pr.query.size()) {
+            closesocket(pr.sock);
+            pr.sock = INVALID_SOCKET;
+            return;
+        }
+        pr.retries = 0;
+        pr.nextRetry = now + 350;
+        pr.active = true;
+    };
+    auto stopProbe = [&](Probe &pr) {
+        if (pr.sock != INVALID_SOCKET) closesocket(pr.sock);
+        pr.sock = INVALID_SOCKET;
+        pr.active = false;
+    };
+
+    // 250ms 内首选无有效响应就并行启动下一台；先到的有效应答胜出。
+    // 不按健康度重排：内外网混合 DNS 时，内网域名必须始终先问内网服务器。
+    const uint64_t hedgeDelay = 250;
+    const int maxRetries = 2;
+    uint64_t now = util::nowMs();
+    uint64_t deadline = now + (uint64_t)std::max(100, timeoutMs);
+    size_t nextStart = 0;
+    uint64_t startAt = now;
+    std::vector<uint8_t> lastPkt;
+    std::string lastServer, lastStatus = "timeout";
+
+    auto startDue = [&](uint64_t t) {
+        while (nextStart < eps.size() && startAt <= t) {
+            startOne(nextStart, t);
+            nextStart++;
+            startAt = t + hedgeDelay;
+        }
+    };
+    startDue(now);
+
+    while (now < deadline) {
+        uint64_t nextEvent = deadline;
+        if (nextStart < eps.size() && startAt < nextEvent) nextEvent = startAt;
+        bool anyActive = false;
+        for (auto &pr : probes) {
+            if (!pr.active) continue;
+            anyActive = true;
+            if (pr.retries < maxRetries && pr.nextRetry < nextEvent) nextEvent = pr.nextRetry;
+        }
+        if (!anyActive && nextStart >= eps.size()) break;
+        if (nextEvent < now) nextEvent = now;
+        int wait = (int)(nextEvent - now);
+
+        if (!anyActive) {
+            Sleep((DWORD)std::max(1, wait));  // 等待下一台对冲目标启动
+        } else {
+            fd_set fds;
+            FD_ZERO(&fds);
+            for (auto &pr : probes)
+                if (pr.active) FD_SET(pr.sock, &fds);
+            timeval tv{wait / 1000, (wait % 1000) * 1000};
+            int r = select(0, &fds, nullptr, nullptr, &tv);
+            now = util::nowMs();
+            if (r > 0) {
+                for (auto &pr : probes) {
+                    if (!pr.active || !FD_ISSET(pr.sock, &fds)) continue;
+                    uint8_t buf[65535];
+                    sockaddr_storage from{};
+                    int fl = sizeof(from);
+                    int n = recvfrom(pr.sock, (char *)buf, sizeof(buf), 0, (sockaddr *)&from, &fl);
+                    if (n < 12) {
+                        if (n < 0) {
+                            // ICMP 不可达等：本轮结束，让其它对冲目标继续
+                            stopProbe(pr);
+                            if (noteUpstreamWarn(eps[pr.epIndex].server))
+                                activity::warn("DNS", "上游无响应 服务器=" + eps[pr.epIndex].server +
+                                                  " 域名=" + qname + " 结果=error");
+                        }
+                        continue;
+                    }
+                    if (dnsGetId(buf, (size_t)n) != pr.id) continue;
+                    if (!sameEndpoint((sockaddr *)&from, (const sockaddr *)&eps[pr.epIndex].ss)) continue;
+                    DnsMeta meta{};
+                    if (!dnsAnalyze(buf, (size_t)n, meta) || !meta.isResponse) continue;
+
+                    std::vector<uint8_t> resp(buf, buf + n);
+                    if (meta.truncated) {
+                        std::vector<uint8_t> resp2;
+                        int remain = (int)(deadline > now ? deadline - now : 0);
+                        bool tcpOk = false;
+                        if (remain > 0 &&
+                            tcpQuery(eps[pr.epIndex].ss, eps[pr.epIndex].slen, pr.query, pr.id, remain,
+                                     resp2)) {
+                            DnsMeta m2{};
+                            if (dnsAnalyze(resp2.data(), resp2.size(), m2) && m2.isResponse &&
+                                !m2.truncated) {
+                                resp = std::move(resp2);
+                                tcpOk = true;
+                            }
+                        }
+                        if (!tcpOk) {
+                            stopProbe(pr);
+                            lastPkt = std::move(resp);
+                            lastServer = eps[pr.epIndex].server;
+                            lastStatus = "truncated";
+                            continue;
+                        }
+                    }
+                    if (!dnsAnalyze(resp.data(), resp.size(), meta)) {
+                        stopProbe(pr);
+                        continue;
+                    }
+                    if (meta.rcode == 0 || meta.rcode == 3) {
+                        out.ok = true;
+                        out.pkt = std::move(resp);
+                        out.server = eps[pr.epIndex].server;
+                        out.rcode = meta.rcode;
+                        out.status = rcodeStatus(meta.rcode);
+                        out.fallback = eps[pr.epIndex].fallback;
+                        for (size_t k = 0; k < probes.size(); ++k) {
+                            if (k == pr.epIndex) continue;
+                            if (probes[k].active) {
+                                if (noteUpstreamWarn(eps[k].server))
+                                    activity::warn("DNS", "上游对冲未及时应答 服务器=" + eps[k].server +
+                                                      " 域名=" + qname + " 已由=" +
+                                                      eps[pr.epIndex].server + " 应答");
+                                stopProbe(probes[k]);
+                            }
+                        }
+                        return out;
+                    }
+                    // SERVFAIL/REFUSED 等：记录后等其它对冲目标
+                    if (noteUpstreamWarn(eps[pr.epIndex].server))
+                        activity::warn("DNS", "上游返回异常 服务器=" + eps[pr.epIndex].server +
+                                          " 域名=" + qname + " 结果=" + rcodeStatus(meta.rcode));
+                    lastPkt = std::move(resp);
+                    lastServer = eps[pr.epIndex].server;
+                    lastStatus = rcodeStatus(meta.rcode);
+                    stopProbe(pr);
                 }
+            } else if (r < 0) {
+                Sleep(5);
             }
         }
-        if (valid) {
-            if (meta.rcode == 0 || meta.rcode == 3) {
-                markServer(s, true);
-                out.ok = true;
-                out.pkt = std::move(resp);
-                out.server = s;
-                out.status = rcodeStatus(meta.rcode);
-                out.rcode = meta.rcode;
-                return out;
+        now = util::nowMs();
+        startDue(now);
+        for (auto &pr : probes) {
+            if (!pr.active) continue;
+            if (pr.retries < maxRetries && now >= pr.nextRetry) {
+                sendto(pr.sock, (const char *)pr.query.data(), (int)pr.query.size(), 0,
+                       (const sockaddr *)&eps[pr.epIndex].ss, eps[pr.epIndex].slen);
+                pr.retries++;
+                pr.nextRetry = now + 350;
             }
-            markServer(s, false);
-            lastPkt = std::move(resp);
-            lastServer = s;
-            lastStatus = rcodeStatus(meta.rcode);
-            continue;
         }
-        markServer(s, false);
-        lastServer = s;
-        lastStatus = "timeout";
+    }
+
+    for (auto &pr : probes) {
+        if (!pr.active) continue;
+        if (noteUpstreamWarn(eps[pr.epIndex].server))
+            activity::warn("DNS", "上游无响应 服务器=" + eps[pr.epIndex].server + " 域名=" + qname +
+                                      " 结果=timeout");
+        stopProbe(pr);
     }
     out.ok = false;
     out.server = lastServer;
@@ -553,7 +720,7 @@ UpstreamResult Engine::forward(const std::vector<uint8_t> &query, const Profile 
 }
 
 ResolveResult Engine::lookupPacket(const std::vector<uint8_t> &query, const std::string &profileId,
-                                   bool useCache) {
+                                   bool useCache, bool allowFallback) {
     ResolveResult out;
     DnsQuestion q;
     if (!dnsParseQuestion(query.data(), query.size(), q)) { out.status = "error"; return out; }
@@ -590,8 +757,18 @@ ResolveResult Engine::lookupPacket(const std::vector<uint8_t> &query, const std:
         }
     }
 
+    Profile fallbackProfile;
+    const Profile *fallback = nullptr;
+    if (allowFallback) {
+        std::string defId = cfg_.defaultProfile();
+        if (!defId.empty() && defId != p.id && cfg_.profileById(defId, fallbackProfile))
+            fallback = &fallbackProfile;
+    }
     uint64_t t0 = nowMs();
-    UpstreamResult up = forward(query, p, cfg_.resolver().queryTimeoutMs);
+    UpstreamResult up = forward(query, p, cfg_.resolver().queryTimeoutMs, fallback);
+    if (up.fallback && noteFallback(p.id))
+        activity::warn("DNS", "规则配置无可用上游，已回退默认配置 配置=" + p.name + " 域名=" + q.name +
+                                  " 上游=" + up.server);
     out.latencyMs = (double)(nowMs() - t0);
     out.upstream = up.server;
     if (!up.pkt.empty()) {
@@ -614,14 +791,14 @@ ResolveResult Engine::lookupPacket(const std::vector<uint8_t> &query, const std:
 }
 
 ResolveResult Engine::lookupName(const std::string &domain, uint16_t qtype, const std::string &profileId,
-                                 bool useCache) {
+                                 bool useCache, bool allowFallback) {
     auto q = buildQuery(domain, qtype, util::randU16());
     if (q.empty()) {
         ResolveResult r;
         r.status = "error";
         return r;
     }
-    auto out = lookupPacket(q, profileId, useCache);
+    auto out = lookupPacket(q, profileId, useCache, allowFallback);
     out.qtype = qtype;
     return out;
 }
@@ -649,10 +826,11 @@ ResolveResult Engine::resolveForHost(const std::string &host, const std::string 
         out.ruleMatch = choice.ruleMatch;
         return out;
     }
-    out = lookupName(host, qtype, choice.profileId, true);
+    const bool allowFallback = choice.ruleType == "app";
+    out = lookupName(host, qtype, choice.profileId, true, allowFallback);
     // 只有 AAAA 记录的站点：A 查询为空时自动补一次 AAAA
     if (out.status == "ok" && out.ips.empty() && qtype == 1) {
-        auto out6 = lookupName(host, 28, choice.profileId, true);
+        auto out6 = lookupName(host, 28, choice.profileId, true, allowFallback);
         if (out6.status == "ok" && !out6.ips.empty()) {
             out6.ruleType = choice.ruleType;
             out6.ruleMatch = choice.ruleMatch;

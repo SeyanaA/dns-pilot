@@ -263,12 +263,23 @@ inline bool isAdmin() {
 }
 
 // 程序图标（资源 ID 1，见 src/app.rc）；资源缺失时回退系统默认图标
+inline HICON appIconSized(int cx, int cy) {
+    HICON h = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, cx, cy,
+                                LR_DEFAULTCOLOR);
+    if (!h)
+        h = (HICON)LoadImageW(nullptr, MAKEINTRESOURCEW(32512), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+    return h;
+}
+
 inline HICON appIcon() {
-    static HICON cached = nullptr;
-    if (!cached) {
-        cached = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
-        if (!cached) cached = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
-    }
+    static HICON cached = appIconSized(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+    return cached;
+}
+
+// 标题栏/任务栏的小图标：单独按 SM_CXSMICON 取，避免把 32×32 图标硬缩放成 16/20
+inline HICON appIconSmall() {
+    static HICON cached =
+        appIconSized(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
     return cached;
 }
 

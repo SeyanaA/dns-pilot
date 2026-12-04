@@ -4,6 +4,7 @@
 // 所有尺寸以 96 DPI 为基准，运行时按 GetDpiForWindow 缩放；窗口为模态，关闭后
 // 由调用方的消息循环继续处理。源文件使用 UTF-8，界面文案为中文。
 
+#include "util.h"
 #include "process_picker.h"
 
 #include <commctrl.h>
@@ -1686,9 +1687,8 @@ bool RegisterPickerClass(HINSTANCE inst) {
     wc.lpfnWndProc = PickerWndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
-    wc.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
-    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
-    wc.hIconSm = wc.hIcon;
+    wc.hIcon = util::appIcon();
+    wc.hIconSm = util::appIconSmall();
     wc.hbrBackground = nullptr;
     wc.lpszClassName = L"DnsPilot.ProcessPicker";
 

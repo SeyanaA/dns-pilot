@@ -5,6 +5,7 @@
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
+#include <shlobj.h>
 #include <windows.h>
 #include <windowsx.h>
 
@@ -18,6 +19,8 @@
 
 #include "autostart.h"
 #include "browsers.h"
+#include "activity.h"
+#include "zip.h"
 #include "process_picker.h"
 #include "systemdns.h"
 #include "ui_chart.h"
@@ -91,9 +94,9 @@ Color kLogoText(255, 255, 255, 255);
 bool gLightTheme = false;
 
 const wchar_t *kNavNames[] = {L"总览", L"应用规则", L"域名规则", L"DNS 服务器",
-                              L"浏览器绑定", L"系统接管", L"绑定查询", L"设置"};
+                              L"浏览器绑定", L"系统接管", L"绑定查询", L"设置", L"活动日志"};
 const wchar_t *kPageTitles[] = {L"总览", L"应用规则", L"域名规则", L"DNS 服务器",
-                                L"浏览器绑定", L"系统接管", L"绑定查询", L"设置"};
+                                L"浏览器绑定", L"系统接管", L"绑定查询", L"设置", L"活动日志"};
 const wchar_t *kPageSubs[] = {
     L"实时解析流、规则命中与缓存效果",
     L"让指定进程单独使用某个 DNS，可直接从运行中的进程选择",
@@ -103,12 +106,13 @@ const wchar_t *kPageSubs[] = {
     L"把系统 DNS 指向本机解析器，让域名规则全局生效",
     L"查看某个程序或域名当前生效的 DNS 绑定",
     L"缓存、代理、端口与退出行为",
+    L"最近 7 天的启动、改动、代理连接与 DNS 异常",
 };
 
 const int kSidebarW = 216;
 const int kHeaderH = 72;
 const int kTitleH = 52;
-const int kPageCount = 8;
+const int kPageCount = 9;
 
 enum {
     A_NONE = 0,
@@ -139,6 +143,11 @@ enum {
     A_IMPORT_CONFIG,
     A_OPEN_PANEL,
     A_NAV_BROWSER,
+    A_LOG_REFRESH,
+    A_LOG_OPEN_DIR,
+    A_LOG_FILTER,
+    A_LOG_LEVEL,
+    A_LOG_EXPORT,
 };
 
 enum { ID_TIMER = 1, ID_CHART = 100 };
@@ -167,6 +176,20 @@ struct UIState {
     Config cfg;
     std::vector<BrowserProfileInfo> browsers;
     std::vector<BrowserProfileInfo> secureDns;  // 运行中且开启安全 DNS 的浏览器配置
+    // 活动日志页（只读）
+    int logFilter = 0;  // 类别：0 全部 1 代理 2 DNS 3 异常
+    int logLevel = 0;   // 级别：0 全部 1 INFO 2 WARN 3 ERROR
+    int logTotal = 0;   // 未筛选的记录数（区分“没有日志”和“筛选无匹配”）
+    std::vector<std::string> logLines;
+    std::wstring logDir;
+    uint64_t logStamp = 0;        // 已加载日志文件的指纹
+    uint64_t lastLogCheck = 0;    // 上次自动刷新检查时间
+    // 系统接管的实际覆盖（来自网卡枚举，不只看配置标记）
+    int takeoverExpected = 0;
+    int takeoverTaken = 0;
+    int takeoverExpected6 = 0;
+    int takeoverTaken6 = 0;
+    bool takeoverChecked = false;
     std::vector<AdapterInfo> adapters;
     std::vector<RECT> navRects;
     std::vector<Action> actions;
@@ -382,11 +405,12 @@ void roundRect(Graphics &g, RectF r, float rad, Color fill, Color border = Color
 }
 
 void str(Graphics &g, const std::wstring &s, Font *f, Color c, RectF r,
-         StringAlignment ha = StringAlignmentNear, bool ellipsis = true) {
+         StringAlignment ha = StringAlignmentNear, bool ellipsis = true, bool noWrap = false) {
     if (s.empty()) return;
     StringFormat fmt;
     fmt.SetAlignment(ha);
     fmt.SetLineAlignment(StringAlignmentCenter);
+    if (noWrap) fmt.SetFormatFlags(StringFormatFlagsNoWrap);
     if (ellipsis) fmt.SetTrimming(StringTrimmingEllipsisCharacter);
     SolidBrush b(c);
     g.DrawString(s.c_str(), (INT)s.size(), f, r, &fmt, &b);
@@ -545,7 +569,7 @@ bool saveRule(bool app, int index, const std::wstring &matchW, const std::string
     std::string match = narrow(matchW);
     std::string note = narrow(noteW);
     std::string pid = profileId;
-    return uiState.ctx->cfg->update(
+    bool ok = uiState.ctx->cfg->update(
         [&](Config &c) {
             if (!servers.empty()) {
                 Profile p;
@@ -578,6 +602,12 @@ bool saveRule(bool app, int index, const std::wstring &matchW, const std::string
             return true;
         },
         err);
+    if (ok) {
+        activity::info("规则", std::string(app ? "应用" : "域名") +
+                                  (index >= 0 ? "规则已修改" : "规则已添加") + " match=" + match +
+                                  " 配置=" + pid);
+    }
+    return ok;
 }
 
 // ---------------------------------------------------------------- 通用表单对话框
@@ -937,7 +967,7 @@ bool ShowForm(HWND owner, const std::wstring &title, std::vector<FormItem> items
         wc.hInstance = uiState.inst;
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hIcon = util::appIcon();
-        wc.hIconSm = wc.hIcon;
+        wc.hIconSm = util::appIconSmall();
         wc.hbrBackground = nullptr;  // 背景由 WM_ERASEBKGND 按主题填充
         wc.lpszClassName = L"DNSPilotForm";
         RegisterClassExW(&wc);
@@ -967,7 +997,7 @@ bool ShowForm(HWND owner, const std::wstring &title, std::vector<FormItem> items
     if (!dlg) return false;
     SetWindowTextW(dlg, st.title.c_str());
     SendMessageW(dlg, WM_SETICON, ICON_SMALL,
-                 (LPARAM)util::appIcon());
+                 (LPARAM)util::appIconSmall());
     SendMessageW(dlg, WM_SETICON, ICON_BIG,
                  (LPARAM)util::appIcon());
     // 系统标题栏按当前主题着色（浅色为白底深字）
@@ -1011,10 +1041,100 @@ bool parseServers(const std::wstring &text, std::vector<std::string> &out, std::
     return true;
 }
 
+void updateTakeoverCounts() {
+    int e4 = 0, t4 = 0, e6 = 0, t6 = 0;
+    for (auto &a : uiState.adapters) {
+        if (!a.up) continue;
+        if (a.hasIpv4) {
+            e4++;
+            for (auto &ip : a.dns4)
+                if (util::isLoopbackHost(ip)) {
+                    t4++;
+                    break;
+                }
+        }
+        bool want6 = false;
+        for (auto &b : uiState.cfg.takeover.backup)
+            if (b.family == "ipv6" && b.alias == a.alias) want6 = true;
+        if (want6 && (a.hasIpv6 || !a.dns6.empty())) {
+            e6++;
+            for (auto &ip : a.dns6)
+                if (util::isLoopbackHost(ip)) {
+                    t6++;
+                    break;
+                }
+        }
+    }
+    uiState.takeoverExpected = e4;
+    uiState.takeoverTaken = t4;
+    uiState.takeoverExpected6 = e6;
+    uiState.takeoverTaken6 = t6;
+}
+
+// 只有配置记录为已接管、且实际网卡（IPv4 以及备份中记录过的 IPv6）都指向本机，才算生效。
+bool takeoverEffective() {
+    return uiState.cfg.takeover.active && uiState.takeoverExpected > 0 &&
+           uiState.takeoverTaken == uiState.takeoverExpected &&
+           (uiState.takeoverExpected6 == 0 || uiState.takeoverTaken6 == uiState.takeoverExpected6);
+}
+
+std::wstring takeoverRatio() {
+    std::wstring s = L"IPv4 " + std::to_wstring(uiState.takeoverTaken) + L"/" +
+                     std::to_wstring(uiState.takeoverExpected);
+    if (uiState.takeoverExpected6 > 0)
+        s += L" · IPv6 " + std::to_wstring(uiState.takeoverTaken6) + L"/" +
+             std::to_wstring(uiState.takeoverExpected6);
+    return s;
+}
+
+// 主进程启动时已复核；这里负责“登录时网卡还没就绪”的延迟复核与修复。
+void maybeRepairTakeover() {
+    if (uiState.takeoverChecked) return;
+    if (!uiState.cfg.takeover.active) {
+        uiState.takeoverChecked = true;
+        return;
+    }
+    if (uiState.takeoverExpected <= 0) return;  // 网卡未就绪，继续等
+    if (takeoverEffective()) {
+        uiState.takeoverChecked = true;
+        return;
+    }
+    if (!uiState.ctx || !uiState.ctx->engine || !uiState.ctx->engine->ready()) return;
+    uiState.takeoverChecked = true;
+    std::string ratio = narrow(takeoverRatio());
+    if (!util::isAdmin()) {
+        activity::warn("接管", "界面复核：接管不完整（" + ratio + "），需要管理员修复");
+        return;
+    }
+    if (uiState.cfg.resolver.port != 53) {
+        activity::warn("接管", "界面复核：接管不完整（" + ratio + "），解析端口不是 53，未修复");
+        return;
+    }
+    std::string terr;
+    if (!uiState.ctx->engine->selfTest(terr)) {
+        activity::error("接管", "界面复核：自检失败，未修复：" + terr);
+        return;
+    }
+    std::vector<TakeoverBackup> backup = uiState.cfg.takeover.backup;
+    TakeoverResult res;
+    if (SystemDns::repair(backup, uiState.ctx->engine->ipv6Ready(), res)) {
+        uiState.ctx->cfg->setTakeover(true, backup);
+        uiState.adapters = SystemDns::adapters();
+        updateTakeoverCounts();
+        activity::info("接管", "界面复核：修复成功 " + res.message);
+        toast(L"已修复系统 DNS 接管");
+    } else {
+        activity::error("接管", "界面复核：修复失败 " + res.message);
+        toast(L"系统 DNS 接管异常，修复失败");
+    }
+}
+
 void refreshData() {
     uiState.cfg = uiState.ctx->cfg->snapshot();
     uiState.stats = uiState.ctx->stats->view(60);
     uiState.secureDns = browsers::secureDnsRunning();
+    updateTakeoverCounts();
+    maybeRepairTakeover();
 }
 
 // 重新扫描浏览器配置，并让安全 DNS 检测缓存失效后立刻重算
@@ -1022,6 +1142,45 @@ void refreshBrowsers() {
     uiState.browsers = browsers::scan();
     browsers::invalidateSecureDnsCache();
     uiState.secureDns = browsers::secureDnsRunning();
+}
+
+bool logLineMatches(const std::string &line, int filter, int level) {
+    switch (filter) {
+        case 1:
+            if (line.find("[代理]") == std::string::npos) return false;
+            break;
+        case 2:
+            if (line.find("[DNS]") == std::string::npos) return false;
+            break;
+        case 3:
+            if (line.find("[WARN]") == std::string::npos &&
+                line.find("[ERROR]") == std::string::npos)
+                return false;
+            break;
+        default: break;
+    }
+    switch (level) {
+        case 1: return line.find("[INFO]") != std::string::npos;
+        case 2: return line.find("[WARN]") != std::string::npos;
+        case 3: return line.find("[ERROR]") != std::string::npos;
+        default: return true;
+    }
+}
+
+// 活动日志页：从最近 7 天的文件读取，最新在上。
+// keepScroll=true 用于自动刷新（保留阅读位置）；进入页面/切换筛选时归零。
+void loadActivityLog(bool keepScroll = false) {
+    uiState.logDir = util::w(activity::dir());
+    // 先取指纹再读文件：若读盘期间又有新日志，下次检查会发现指纹不同并重读。
+    uiState.logStamp = activity::stamp();
+    auto all = activity::recentLines(4000);
+    uiState.logTotal = (int)all.size();
+    uiState.logLines.clear();
+    for (auto &line : all)
+        if (logLineMatches(line, uiState.logFilter, uiState.logLevel))
+            uiState.logLines.push_back(line);
+    uiState.lastLogCheck = util::nowMs();
+    if (!keepScroll) uiState.scroll[8] = 0;
 }
 
 // 标题栏主题按钮：切换后立即生效并写入配置（ConfigStore 是唯一写入点）
@@ -1039,6 +1198,7 @@ void toggleTheme() {
     }
     applyTheme(light);
     refreshData();
+    activity::info("配置", light ? "主题切换为浅色" : "主题切换为深色");
     toast(light ? L"已切换到浅色主题" : L"已切换到深色主题");
 }
 
@@ -1237,6 +1397,9 @@ void openProfileDialog(int index) {
         msgErr(uiState.hwnd, util::w(err));
         return;
     }
+    activity::info("配置", std::string(id.empty() ? "DNS 配置已添加" : "DNS 配置已修改") +
+                              " 名称=" + name + " 服务器=" + narrow(joinServers(servers)) +
+                              " 策略=" + strategy);
     refreshData();
     toast(L"DNS 配置已保存");
     InvalidateRect(uiState.hwnd, nullptr, FALSE);
@@ -1398,11 +1561,24 @@ void openSettingsDialog() {
             if (!uiState.ctx->proxy->start(perr)) {
                 uiState.ctx->cfg->update([&](Config &c) { c.proxy.enabled = false; return true; }, perr);
                 msgErr(uiState.hwnd, L"代理启动失败：" + util::w(perr));
+                activity::warn("代理", "从设置启动代理失败：" + perr);
+            } else {
+                activity::info("代理", "代理已启动 端口=" + std::to_string(newProxyPort));
             }
         } else {
             uiState.ctx->proxy->stop();
+            activity::info("代理", "代理已停止");
         }
     }
+    activity::info("配置", "设置已保存 缓存=" + std::string(out[1].on ? "开" : "关") +
+                              " 解析端口=" + std::to_string(newPort) +
+                              " 面板端口=" + std::to_string(newHttp) +
+                              " 代理=" + std::string(proxyNow ? "开" : "关") +
+                              " 退出恢复=" + std::string(out[9].on ? "开" : "关") +
+                              " 桌面窗口=" + std::string(out[10].on ? "开" : "关") +
+                              " 主题=" + newTheme +
+                              " 开机自启动=" + std::string(newAutoStart ? "开" : "关") +
+                              " 自动接管=" + std::string(newAutoTakeover ? "开" : "关"));
     refreshData();
     toast(restart ? L"设置已保存，端口修改重启后生效" : L"设置已保存");
     InvalidateRect(uiState.hwnd, nullptr, FALSE);
@@ -1468,9 +1644,12 @@ void openBrowserDialog(int index) {
     std::string url = off ? std::string() : narrow(trimW(out[1].value));
     std::string msg, backup;
     if (!browsers::apply(b.browser, b.folder, url, off, msg, backup)) {
+        activity::warn("浏览器", "绑定失败 " + b.browserName + "/" + b.name + "：" + msg);
         msgErr(uiState.hwnd, util::w(msg));
         return;
     }
+    activity::info("浏览器", std::string(off ? "恢复默认 " : "绑定 DoH ") + b.browserName + "/" + b.name +
+                              (off ? std::string() : " DoH=" + url));
     toast(off ? L"已恢复浏览器默认 DNS" : L"浏览器安全 DNS 已写入配置");
     refreshBrowsers();
     InvalidateRect(uiState.hwnd, nullptr, FALSE);
@@ -1535,6 +1714,211 @@ std::wstring pickOpenFile(HWND owner) {
     return buf;
 }
 
+// ---------------------------------------------------------------- 诊断日志导出
+
+static std::string joinList(const std::vector<std::string> &v, const char *sep = ",") {
+    std::string out;
+    for (auto &s : v) {
+        if (!out.empty()) out += sep;
+        out += s;
+    }
+    return out;
+}
+
+static std::string osVersionText() {
+    struct OsInfo {
+        ULONG size;
+        ULONG major;
+        ULONG minor;
+        ULONG build;
+        ULONG platform;
+        WCHAR csd[128];
+    };
+    using Fn = LONG(WINAPI *)(OsInfo *);
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    auto fn = nt ? (Fn)GetProcAddress(nt, "RtlGetVersion") : nullptr;
+    OsInfo vi{};
+    vi.size = sizeof(vi);
+    if (fn && fn(&vi) == 0)
+        return std::to_string(vi.major) + "." + std::to_string(vi.minor) + "." +
+               std::to_string(vi.build);
+    return "Windows";
+}
+
+static std::string clockText(uint64_t t) {
+    SYSTEMTIME st{};
+    FILETIME ft{}, lft{};
+    ULARGE_INTEGER ui;
+    ui.QuadPart = t * 10000ULL + 116444736000000000ULL;
+    ft.dwLowDateTime = ui.LowPart;
+    ft.dwHighDateTime = ui.HighPart;
+    FileTimeToLocalFileTime(&ft, &lft);
+    FileTimeToSystemTime(&lft, &st);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+
+static std::string readTailText(const std::string &path, size_t maxBytes) {
+    HANDLE h = CreateFileW(util::w(path).c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart <= 0) {
+        CloseHandle(h);
+        return {};
+    }
+    uint64_t total = (uint64_t)size.QuadPart;
+    uint64_t start = total > maxBytes ? total - maxBytes : 0;
+    LARGE_INTEGER pos{};
+    pos.QuadPart = (LONGLONG)start;
+    if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
+        CloseHandle(h);
+        return {};
+    }
+    std::string data((size_t)(total - start), '\0');
+    size_t got = 0;
+    while (got < data.size()) {
+        DWORD chunk = (DWORD)std::min<size_t>(data.size() - got, 1u << 20);
+        DWORD read = 0;
+        if (!ReadFile(h, data.data() + got, chunk, &read, nullptr) || read == 0) break;
+        got += read;
+    }
+    CloseHandle(h);
+    data.resize(got);
+    if (start > 0) {
+        size_t nl = data.find('\n');
+        if (nl == std::string::npos) return {};
+        data.erase(0, nl + 1);
+    }
+    return data;
+}
+
+static std::wstring desktopDir() {
+    wchar_t buf[MAX_PATH]{};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, SHGFP_TYPE_CURRENT, buf)))
+        return buf;
+    wchar_t up[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return std::wstring(up, n) + L"\\Desktop";
+    return util::w(util::exeDir());
+}
+
+static std::string buildDiagnostics() {
+    std::string d;
+    auto line = [&](const std::string &s) {
+        d += s;
+        d += "\r\n";
+    };
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char when[32];
+    std::snprintf(when, sizeof(when), "%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
+                  st.wHour, st.wMinute, st.wSecond);
+    Config c = uiState.ctx->cfg->snapshot();
+    line("DNS Pilot 诊断信息");
+    line(std::string("导出时间: ") + when);
+    line("版本: " + uiState.ctx->version);
+    line("进程: pid=" + std::to_string((unsigned long)GetCurrentProcessId()) +
+         " 权限=" + (util::isAdmin() ? "管理员" : "普通用户"));
+    line("系统: " + osVersionText());
+    line("配置文件: " + uiState.ctx->cfg->path());
+    line("解析器: ready=" + std::string(uiState.ctx->engine->ready() ? "1" : "0") +
+         " ipv6=" + std::string(uiState.ctx->engine->ipv6Ready() ? "1" : "0") + " " +
+         c.resolver.listen + ":" + std::to_string(c.resolver.port));
+    line("面板端口: " + std::to_string(c.resolver.httpPort) +
+         " 代理: " + (c.proxy.enabled ? "启用" : "停用") +
+         " ready=" + std::string(uiState.ctx->proxy->ready() ? "1" : "0") +
+         " 端口=" + std::to_string(c.proxy.port));
+    line("系统接管: config.active=" + std::string(c.takeover.active ? "1" : "0") + " 实际 IPv4 " +
+         std::to_string(uiState.takeoverTaken) + "/" + std::to_string(uiState.takeoverExpected) +
+         " IPv6 " + std::to_string(uiState.takeoverTaken6) + "/" +
+         std::to_string(uiState.takeoverExpected6) + " 备份=" +
+         std::to_string(c.takeover.backup.size()) + " 项");
+    line("");
+    line("网卡:");
+    for (auto &a : uiState.adapters) {
+        line("- " + a.alias + " up=" + (a.up ? "1" : "0") + " ipv4=" + (a.hasIpv4 ? "1" : "0") +
+             " DNS4=" + (a.dns4.empty() ? "-" : joinList(a.dns4)) +
+             " DNS6=" + (a.dns6.empty() ? "-" : joinList(a.dns6)) +
+             " mode4=" + a.mode4 + " mode6=" + a.mode6);
+    }
+    line("");
+    line("DNS 配置 (" + std::to_string(c.profiles.size()) + "):");
+    for (auto &p : c.profiles) {
+        line("- " + p.id + " | " + p.name + " | provider=" + p.provider + " | " + p.strategy +
+             " | " + joinList(p.servers));
+    }
+    line("");
+    line("应用规则 (" + std::to_string(c.appRules.size()) + "):");
+    for (auto &r : c.appRules)
+        line("- " + r.match + " -> " + r.profile + " (" + profileNameOf(c, r.profile) +
+             ") enabled=" + (r.enabled ? "1" : "0") +
+             (r.note.empty() ? "" : " note=" + r.note));
+    line("域名规则 (" + std::to_string(c.domainRules.size()) + "):");
+    for (auto &r : c.domainRules)
+        line("- " + r.match + " -> " + r.profile + " (" + profileNameOf(c, r.profile) +
+             ") enabled=" + (r.enabled ? "1" : "0") +
+             (r.note.empty() ? "" : " note=" + r.note));
+    line("");
+    line("最近事件 (最多 200 条，旧→新):");
+    for (auto &e : uiState.stats.events) {
+        std::string rule = e.ruleType == "none" ? "默认" : e.ruleType;
+        char lat[32];
+        std::snprintf(lat, sizeof(lat), "%.0fms", e.latencyMs);
+        line(clockText(e.t) + " | " + e.source + " | " + e.client + "(" + std::to_string(e.pid) +
+             ") | " + e.domain + " " + e.qtype + " | " + rule + " | " + e.profileName + " | " +
+             e.upstream + " | " + e.status + " | " + lat + " | cached=" + (e.cached ? "1" : "0"));
+    }
+    return d;
+}
+
+void exportDiagnostics() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char when[32];
+    std::snprintf(when, sizeof(when), "%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
+                  st.wHour, st.wMinute, st.wSecond);
+    wchar_t stem[64];
+    swprintf(stem, 64, L"dnspilot-logs-%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay,
+             st.wHour, st.wMinute, st.wSecond);
+    std::wstring dir = desktopDir();
+    std::wstring path = dir + L"\\" + stem + L".zip";
+    for (int i = 2; GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; i++) {
+        wchar_t tmp[96];
+        swprintf(tmp, 96, L"%s-%d.zip", stem, i);
+        path = dir + L"\\" + tmp;
+    }
+
+    std::vector<zip::Entry> entries;
+    std::string readme =
+        std::string("DNS Pilot 诊断日志包\r\n") + "导出时间: " + when +
+        "\r\n\r\n"
+        "内容:\r\n"
+        "- README.txt            本说明\r\n"
+        "- diagnostics.txt       系统、端口、接管、网卡、DNS 配置、规则、最近事件\r\n"
+        "- activity-*.log        最近 7 天活动日志（启动、配置、代理连接、DNS 异常、摘要）\r\n"
+        "- dnspilot.log          技术日志末尾（最多 2MB）\r\n\r\n"
+        "注意: 包含域名、进程名、DNS 服务器、网卡地址等本机信息，请只发送给可信对象。\r\n";
+    entries.push_back({"README.txt", readme});
+    entries.push_back({"diagnostics.txt", buildDiagnostics()});
+    auto logs = activity::exportFiles();
+    for (auto &f : logs) entries.push_back({f.name, f.data});
+    std::string tech = readTailText(util::exeDir() + "\\dnspilot.log", 2 * 1024 * 1024);
+    if (!tech.empty()) entries.push_back({"dnspilot.log", tech});
+
+    std::string err;
+    if (!zip::write(narrow(path), entries, err)) {
+        msgErr(uiState.hwnd, L"导出诊断日志失败：\n" + util::w(err));
+        return;
+    }
+    std::wstring name = path.substr(path.find_last_of(L"\\") + 1);
+    activity::info("系统", "导出诊断日志 文件=" + narrow(path) + " 活动日志=" +
+                              std::to_string(logs.size()) + " 个");
+    toastMs(L"已导出到桌面：" + name, 8000);
+}
+
 void exportConfigFile() {
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -1550,6 +1934,9 @@ void exportConfigFile() {
         msgErr(uiState.hwnd, L"无法写入文件：\n" + path);
         return;
     }
+    activity::info("配置", "全量导出 profiles=" + std::to_string(c.profiles.size()) +
+                              " 规则=" + std::to_string(c.appRules.size() + c.domainRules.size()) +
+                              " 文件=" + narrow(path));
     toast(L"已全量导出 " + std::to_wstring(c.profiles.size()) + L" 个 DNS 配置、" +
           std::to_wstring(c.appRules.size() + c.domainRules.size()) + L" 条规则");
 }
@@ -1711,7 +2098,7 @@ int showExportProfilePicker(HWND owner, const std::vector<const Profile *> &prof
         wc.hInstance = uiState.inst;
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hIcon = util::appIcon();
-        wc.hIconSm = wc.hIcon;
+        wc.hIconSm = util::appIconSmall();
         wc.hbrBackground = nullptr;
         wc.lpszClassName = L"DNSPilotExportPick";
         RegisterClassExW(&wc);
@@ -1734,7 +2121,7 @@ int showExportProfilePicker(HWND owner, const std::vector<const Profile *> &prof
                                WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, owner, nullptr,
                                uiState.inst, &st);
     if (!dlg) return -1;
-    SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)util::appIcon());
+    SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)util::appIconSmall());
     SendMessageW(dlg, WM_SETICON, ICON_BIG, (LPARAM)util::appIcon());
     applyDwmTheme(dlg);
     ShowWindow(dlg, SW_SHOW);
@@ -1792,6 +2179,7 @@ void exportSingleProfile() {
         msgErr(uiState.hwnd, L"无法写入文件：\n" + path);
         return;
     }
+    activity::info("配置", "单个导出 配置=" + p.id + " 文件=" + narrow(path));
     toast(L"已导出配置：" + util::w(p.name));
 }
 
@@ -1832,6 +2220,11 @@ bool importConfigPath(const std::wstring &path, HWND owner) {
     }
 
     refreshData();
+    activity::info("配置", "导入完成 新增配置=" + std::to_string(stats.profilesAdded) +
+                              " 复用=" + std::to_string(stats.profilesReused) +
+                              " 新增规则=" + std::to_string(stats.rulesAdded) +
+                              " 跳过=" + std::to_string(stats.rulesSkipped) +
+                              " 文件=" + narrow(path));
     InvalidateRect(uiState.hwnd, nullptr, FALSE);
     MessageBoxW(owner,
                 (L"导入完成。\n\n新增 DNS 配置：" + std::to_wstring(stats.profilesAdded) +
@@ -2035,7 +2428,7 @@ void showImportDialog(HWND owner) {
         wc.hInstance = uiState.inst;
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hIcon = util::appIcon();
-        wc.hIconSm = wc.hIcon;
+        wc.hIconSm = util::appIconSmall();
         wc.hbrBackground = nullptr;  // 背景由 WM_ERASEBKGND 按主题填充
         wc.lpszClassName = L"DNSPilotImport";
         RegisterClassExW(&wc);
@@ -2053,7 +2446,7 @@ void showImportDialog(HWND owner) {
                                WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, owner, nullptr,
                                uiState.inst, &st);
     if (!dlg) return;
-    SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)util::appIcon());
+    SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)util::appIconSmall());
     SendMessageW(dlg, WM_SETICON, ICON_BIG, (LPARAM)util::appIcon());
     applyDwmTheme(dlg);
     ShowWindow(dlg, SW_SHOW);
@@ -2211,7 +2604,7 @@ int showClosePrompt(HWND owner) {
         wc.hInstance = uiState.inst;
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hIcon = util::appIcon();
-        wc.hIconSm = wc.hIcon;
+        wc.hIconSm = util::appIconSmall();
         wc.hbrBackground = nullptr;
         wc.lpszClassName = L"DNSPilotClose";
         RegisterClassExW(&wc);
@@ -2230,7 +2623,7 @@ int showClosePrompt(HWND owner) {
                                WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, owner, nullptr,
                                uiState.inst, &st);
     if (!dlg) return 2;  // 窗口创建失败时按“退出”处理
-    SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)util::appIcon());
+    SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)util::appIconSmall());
     SendMessageW(dlg, WM_SETICON, ICON_BIG, (LPARAM)util::appIcon());
     applyDwmTheme(dlg);
     ShowWindow(dlg, SW_SHOW);
@@ -2265,36 +2658,60 @@ void requestClose(HWND hwnd) {
 
 void applyTakeover(bool restore) {
     if (!util::isAdmin()) {
+        activity::warn("接管", "手动" + std::string(restore ? "恢复" : "接管") + "被拒绝：非管理员");
         msgErr(uiState.hwnd, L"接管系统 DNS 需要管理员权限。\n请点击“以管理员身份重启”，在 UAC 确认后重试。");
         return;
     }
     if (!restore) {
-        if (uiState.ctx->cfg->takeover().active) {
-            msgErr(uiState.hwnd, L"系统 DNS 已接管。请先点「恢复原 DNS」，再重新接管；"
-                                 L"否则会把 127.0.0.1 当成原配置写入备份。");
+        Config snap = uiState.ctx->cfg->snapshot();
+        TakeoverState ts = SystemDns::state(snap.takeover.backup);
+        bool active = snap.takeover.active;
+        bool effective = active && ts.effective();
+        if (active && effective) {
+            activity::info("接管", "手动接管：已接管且生效");
+            msgErr(uiState.hwnd, L"系统 DNS 已接管且生效。\n如需重新接管，请先点「恢复原 DNS」。");
             return;
         }
         if (uiState.cfg.resolver.port != 53) {
+            activity::warn("接管", "手动接管被拒绝：解析端口不是 53");
             msgErr(uiState.hwnd, L"系统接管要求解析端口为 53，当前为 " + std::to_wstring(uiState.cfg.resolver.port) +
                                L"。\n请在“设置”中修改端口并重启。");
             return;
         }
         std::string terr;
         if (!uiState.ctx->engine->selfTest(terr)) {
+            activity::error("接管", "手动接管被拒绝：自检失败 " + terr);
             msgErr(uiState.hwnd, L"自检失败，已拒绝接管：\n" + util::w(terr));
             return;
         }
-        std::vector<TakeoverBackup> backup;
-        TakeoverResult res;
-        if (!SystemDns::apply(uiState.ctx->engine->ipv6Ready(), backup, res)) {
-            msgErr(uiState.hwnd, L"接管失败：\n" + util::w(res.message));
-            return;
+        if (active) {
+            // 配置记录为已接管但实际网卡只恢复了一部分（系统重启后常见）：保留原备份并补齐
+            std::vector<TakeoverBackup> backup = snap.takeover.backup;
+            TakeoverResult res;
+            if (!SystemDns::repair(backup, uiState.ctx->engine->ipv6Ready(), res)) {
+                activity::error("接管", "手动修复失败：" + res.message);
+                msgErr(uiState.hwnd, L"修复接管失败：\n" + util::w(res.message));
+                return;
+            }
+            uiState.ctx->cfg->setTakeover(true, backup);
+            activity::info("接管", "手动修复接管成功 备份=" + std::to_string(backup.size()) + " 项");
+            toast(L"已修复系统 DNS 接管");
+        } else {
+            std::vector<TakeoverBackup> backup;
+            TakeoverResult res;
+            if (!SystemDns::apply(uiState.ctx->engine->ipv6Ready(), backup, res)) {
+                activity::error("接管", "手动接管失败：" + res.message);
+                msgErr(uiState.hwnd, L"接管失败：\n" + util::w(res.message));
+                return;
+            }
+            uiState.ctx->cfg->setTakeover(true, backup);
+            activity::info("接管", "手动接管成功 备份=" + std::to_string(backup.size()) + " 项");
+            toast(L"系统 DNS 已接管");
         }
-        uiState.ctx->cfg->setTakeover(true, backup);
-        toast(L"系统 DNS 已接管");
     } else {
         TakeoverCfg tk = uiState.ctx->cfg->takeover();
         if (tk.backup.empty()) {
+            activity::warn("接管", "手动恢复被拒绝：没有备份");
             msgErr(uiState.hwnd, L"没有可恢复的 DNS 备份");
             return;
         }
@@ -2306,6 +2723,7 @@ void applyTakeover(bool restore) {
                     if (!util::isLoopbackHost(s)) fallback.push_back(s);
         TakeoverResult res;
         if (!SystemDns::restore(tk.backup, res, fallback)) {
+            activity::error("接管", "手动恢复失败：" + res.message);
             std::wstring detail = util::w(res.message);
             for (auto &e : res.errors) detail += L"\n- " + util::w(e);
             msgErr(uiState.hwnd, L"恢复失败：\n" + detail +
@@ -2313,6 +2731,7 @@ void applyTakeover(bool restore) {
             return;
         }
         uiState.ctx->cfg->setTakeover(false, {});
+        activity::info("接管", "手动恢复成功");
         toast(L"系统 DNS 已恢复");
     }
     uiState.adapters = SystemDns::adapters();
@@ -2466,8 +2885,21 @@ void paintHeader(Graphics &g, const RECT &rc) {
     bool resolverReady = uiState.ctx && uiState.ctx->engine && uiState.ctx->engine->ready();
     pills.push_back({resolverReady ? (L"解析器 :" + std::to_wstring(uiState.cfg.resolver.port)) : L"解析器 未监听",
                      resolverReady ? kGreen : kRed, S(118)});
-    pills.push_back({uiState.cfg.takeover.active ? L"系统接管 已接管" : L"系统接管 未接管",
-                     uiState.cfg.takeover.active ? kGreen : kAmber, S(132)});
+    std::wstring tkText = L"系统接管 未接管";
+    Color tkDot = kAmber;
+    if (uiState.cfg.takeover.active) {
+        if (uiState.takeoverExpected == 0) {
+            tkText = L"系统接管 校验中";
+            tkDot = kAmber;
+        } else if (takeoverEffective()) {
+            tkText = L"系统接管 已接管";
+            tkDot = kGreen;
+        } else {
+            tkText = L"系统接管 异常";
+            tkDot = kRed;
+        }
+    }
+    pills.push_back({tkText, tkDot, S(132)});
     pills.push_back({util::isAdmin() ? L"管理员" : L"普通用户", util::isAdmin() ? kGreen : kAmber,
                      S(86)});
     pills.push_back({uiState.cfg.resolver.cacheEnabled ? L"缓存 开启" : L"缓存 关闭",
@@ -2948,18 +3380,45 @@ void paintTakeover(Graphics &g, const RECT &content) {
     int y = content.top;
     RECT status{content.left, y, content.right, y + S(116)};
     bool active = uiState.cfg.takeover.active;
+    bool effective = takeoverEffective();
+    bool abnormal = active && uiState.takeoverExpected > 0 && !effective;
+    bool pending = active && uiState.takeoverExpected == 0;
+    std::wstring title;
+    std::wstring desc;
+    Color titleColor = kAmber;
+    if (effective) {
+        title = L"系统 DNS 已接管";
+        titleColor = kGreen;
+        desc = L"所有应用的域名解析都会经过本程序，域名规则全系统生效。";
+    } else if (abnormal) {
+        title = L"系统 DNS 接管异常";
+        titleColor = kRed;
+        desc = L"配置记录为已接管，但只有 " + takeoverRatio() +
+               L" 项已启用网卡的 DNS 指向本机（开机时可能被系统重置）。点「修复接管」补齐，无需先恢复。";
+    } else if (pending) {
+        title = L"系统 DNS 校验中";
+        desc = L"配置记录为已接管，正在等待网卡就绪后自动复核实际状态。";
+    } else {
+        title = L"系统 DNS 未接管";
+        desc = util::isAdmin() ? L"接管后所有应用都走本机解析器；退出时会自动恢复原 DNS。"
+                               : L"接管需要管理员权限，请先点击“以管理员身份重启”。";
+    }
     roundRect(g, RectF((REAL)status.left, (REAL)status.top, (REAL)(status.right - status.left),
                        (REAL)(status.bottom - status.top)),
-              (REAL)S(12), active ? kTakeoverOnBg : kTakeoverOffBg,
-              active ? kTakeoverOnBorder : kTakeoverOffBorder);
-    str(g, active ? L"系统 DNS 已接管" : L"系统 DNS 未接管", uiState.fH2, active ? kGreen : kAmber,
+              (REAL)S(12), effective ? kTakeoverOnBg : kTakeoverOffBg,
+              effective ? kTakeoverOnBorder : kTakeoverOffBorder);
+    str(g, title, uiState.fH2, titleColor,
         RectF((REAL)(status.left + S(18)), (REAL)(status.top + S(14)), (REAL)S(320), (REAL)S(24)));
-    str(g, active ? L"所有应用的域名解析都会经过本程序，域名规则全系统生效。"
-                  : (util::isAdmin() ? L"接管后所有应用都走本机解析器；退出时会自动恢复原 DNS。"
-                                     : L"接管需要管理员权限，请先点击“以管理员身份重启”。"),
-        uiState.fSmall, kMuted,
-        RectF((REAL)(status.left + S(18)), (REAL)(status.top + S(44)), (REAL)(status.right - status.left - S(36)),
-              (REAL)S(40)));
+    str(g, desc, uiState.fSmall, kMuted,
+        RectF((REAL)(status.left + S(18)), (REAL)(status.top + S(44)),
+              (REAL)(status.right - status.left - S(36)), (REAL)S(40)));
+    if (active) {
+        std::wstring ratio = L"实际 " + takeoverRatio() + L" 项指向本机";
+        str(g, ratio, uiState.fTiny, effective ? kGreen : kRed,
+            RectF((REAL)(status.right - S(310)), (REAL)(status.top + S(16)), (REAL)S(292),
+                  (REAL)S(18)),
+            StringAlignmentFar);
+    }
     int by = status.top + S(76);
     auto btn = [&](const wchar_t *text, int kind, bool primary, int xoff, int w) {
         RECT r{status.left + S(xoff), by, status.left + S(xoff + w), by + S(30)};
@@ -2971,7 +3430,7 @@ void paintTakeover(Graphics &g, const RECT &content) {
             StringAlignmentCenter);
         addAct(r, kind);
     };
-    btn(L"接管系统 DNS", A_TAKEOVER, !active, 18, 132);
+    btn(abnormal ? L"修复接管" : L"接管系统 DNS", A_TAKEOVER, !effective, 18, 132);
     btn(L"恢复原 DNS", A_RESTORE, false, 160, 112);
     if (!util::isAdmin()) btn(L"以管理员身份重启", A_ELEVATE, true, 282, 160);
     if (active) {
@@ -3230,6 +3689,121 @@ void paintSettings(Graphics &g, const RECT &content) {
     addAct(quit, A_QUIT);
 }
 
+void paintActivity(Graphics &g, const RECT &content) {
+    int y = content.top;
+    const int page = 8;
+    RECT head{content.left, y, content.right, y + S(96)};
+    roundRect(g, RectF((REAL)head.left, (REAL)head.top, (REAL)(head.right - head.left),
+                       (REAL)(head.bottom - head.top)),
+              (REAL)S(12), kCard, kLine);
+    str(g, L"活动日志", uiState.fH2, kText,
+        RectF((REAL)(head.left + S(18)), (REAL)(head.top + S(10)), (REAL)S(220), (REAL)S(22)));
+    std::wstring dir = uiState.logDir.empty() ? L"—" : uiState.logDir;
+    str(g, L"保留 7 天 · 最新记录在上 · 目录 " + dir, uiState.fSmall, kMuted,
+        RectF((REAL)(head.left + S(18)), (REAL)(head.top + S(38)),
+              (REAL)(head.right - head.left - S(380)), (REAL)S(18)));
+
+    auto smallBtn = [&](RECT r, const wchar_t *text, int kind, bool primary) {
+        roundRect(g, RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)),
+                  (REAL)S(8), primary ? kBtnPrimary : kBtnBg,
+                  primary ? kBtnPrimaryBorder : kLine2);
+        str(g, text, uiState.fSmall, primary ? kCyan : kText,
+            RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)),
+            StringAlignmentCenter);
+        addAct(r, kind);
+    };
+    smallBtn(RECT{head.right - S(360), head.top + S(14), head.right - S(284), head.top + S(44)},
+             L"刷新", A_LOG_REFRESH, false);
+    smallBtn(RECT{head.right - S(276), head.top + S(14), head.right - S(176), head.top + S(44)},
+             L"导出日志", A_LOG_EXPORT, true);
+    smallBtn(RECT{head.right - S(168), head.top + S(14), head.right - S(18), head.top + S(44)},
+             L"打开日志目录", A_LOG_OPEN_DIR, false);
+
+    const wchar_t *filters[] = {L"全部", L"代理", L"DNS", L"异常"};
+    int fx = head.left + S(18);
+    int fy = head.top + S(62);
+    for (int i = 0; i < 4; i++) {
+        RECT fr{fx, fy, fx + S(68), fy + S(26)};
+        bool active = uiState.logFilter == i;
+        roundRect(g, RectF((REAL)fr.left, (REAL)fr.top, (REAL)(fr.right - fr.left),
+                           (REAL)(fr.bottom - fr.top)),
+                  (REAL)S(7), active ? kBtnPrimary : kBtnBg, active ? kBtnPrimaryBorder : kLine2);
+        str(g, filters[i], uiState.fTiny, active ? kCyan : kMuted,
+            RectF((REAL)fr.left, (REAL)fr.top, (REAL)(fr.right - fr.left), (REAL)(fr.bottom - fr.top)),
+            StringAlignmentCenter);
+        addAct(fr, A_LOG_FILTER, i);
+        fx += S(76);
+    }
+
+    // 级别筛选：与类别筛选组合生效（例如「代理」+「警告」只看代理的 WARN/ERROR）
+    int lx = fx + S(6);
+    Pen vsep(kLineSoft);
+    g.DrawLine(&vsep, (INT)lx, (INT)fy, (INT)lx, (INT)(fy + S(26)));
+    lx += S(14);
+    str(g, L"级别", uiState.fTiny, kDim,
+        RectF((REAL)lx, (REAL)fy, (REAL)S(32), (REAL)S(26)));
+    lx += S(36);
+    const wchar_t *levels[] = {L"全部", L"信息", L"警告", L"错误"};
+    for (int i = 0; i < 4; i++) {
+        RECT lr{lx, fy, lx + S(62), fy + S(26)};
+        bool active = uiState.logLevel == i;
+        roundRect(g, RectF((REAL)lr.left, (REAL)lr.top, (REAL)(lr.right - lr.left),
+                           (REAL)(lr.bottom - lr.top)),
+                  (REAL)S(7), active ? kBtnPrimary : kBtnBg, active ? kBtnPrimaryBorder : kLine2);
+        str(g, levels[i], uiState.fTiny, active ? kCyan : kMuted,
+            RectF((REAL)lr.left, (REAL)lr.top, (REAL)(lr.right - lr.left), (REAL)(lr.bottom - lr.top)),
+            StringAlignmentCenter);
+        addAct(lr, A_LOG_LEVEL, i);
+        lx += S(68);
+    }
+
+    RECT card{content.left, head.bottom + S(12), content.right, content.bottom - S(10)};
+    roundRect(g, RectF((REAL)card.left, (REAL)card.top, (REAL)(card.right - card.left),
+                       (REAL)(card.bottom - card.top)),
+              (REAL)S(12), kCard, kLine);
+    str(g, L"共 " + std::to_wstring(uiState.logLines.size()) +
+               L" 条 · 自动刷新（3 秒）· 来自最近 7 天的 activity-*.log",
+        uiState.fTiny, kDim,
+        RectF((REAL)(card.left + S(16)), (REAL)(card.top + S(8)),
+              (REAL)(card.right - card.left - S(32)), (REAL)S(16)));
+    Pen sep(kLineSoft);
+    g.DrawLine(&sep, (INT)(card.left + S(1)), (INT)(card.top + S(28)),
+               (INT)(card.right - S(1)), (INT)(card.top + S(28)));
+
+    int rowH = S(20);
+    int listTop = card.top + S(32);
+    int visible = std::max(1, (int)((card.bottom - S(8) - listTop) / rowH));
+    int total = (int)uiState.logLines.size();
+    int maxScroll = std::max(0, total - visible);
+    uiState.maxScroll[page] = maxScroll;
+    if (uiState.scroll[page] > maxScroll) uiState.scroll[page] = maxScroll;
+    int start = uiState.scroll[page];
+    for (int i = 0; i < visible && start + i < total; i++) {
+        const std::string &line = uiState.logLines[start + i];
+        Color c = kMuted;
+        if (line.find("[ERROR]") != std::string::npos) c = kRed;
+        else if (line.find("[WARN]") != std::string::npos) c = kAmber;
+        else if (line.find("[INFO]") != std::string::npos) c = kText;
+        str(g, util::w(line), uiState.fMono, c,
+            RectF((REAL)(card.left + S(14)), (REAL)(listTop + i * rowH),
+                  (REAL)(card.right - card.left - S(28)), (REAL)rowH),
+            StringAlignmentNear, true, true);
+    }
+    if (total == 0) {
+        std::wstring hint = uiState.logTotal > 0
+            ? L"当前筛选没有匹配的记录。切换类别或级别，或点「刷新」重新读取。"
+            : L"最近 7 天还没有活动日志。启动、代理连接、DNS 失败或修改设置后会记录在这里。";
+        str(g, hint, uiState.fSmall, kDim,
+            RectF((REAL)(card.left + S(18)), (REAL)(listTop + S(10)),
+                  (REAL)(card.right - card.left - S(36)), (REAL)S(40)));
+    } else if (maxScroll > 0) {
+        str(g, L"滚轮查看更多", uiState.fTiny, kDim,
+            RectF((REAL)(card.right - S(140)), (REAL)(card.bottom - S(24)), (REAL)S(124),
+                  (REAL)S(16)),
+            StringAlignmentFar);
+    }
+}
+
 void paintPage(Graphics &g, const RECT &content) {
     switch (uiState.page) {
         case 0: paintOverview(g, content); break;
@@ -3240,6 +3814,7 @@ void paintPage(Graphics &g, const RECT &content) {
         case 5: paintTakeover(g, content); break;
         case 6: paintLookup(g, content); break;
         case 7: paintSettings(g, content); break;
+        case 8: paintActivity(g, content); break;
     }
 }
 
@@ -3291,11 +3866,39 @@ void onAction(int kind, int index) {
             refreshBrowsers();
             InvalidateRect(uiState.hwnd, nullptr, FALSE);
             break;
+        case A_LOG_REFRESH:
+            loadActivityLog();
+            toast(L"日志已刷新");
+            InvalidateRect(uiState.hwnd, nullptr, FALSE);
+            break;
+        case A_LOG_EXPORT:
+            exportDiagnostics();
+            break;
+        case A_LOG_OPEN_DIR: {
+            std::wstring dir = util::w(activity::dir());
+            ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        }
+        case A_LOG_FILTER:
+            if (index >= 0 && index <= 3) {
+                uiState.logFilter = index;
+                loadActivityLog();
+                InvalidateRect(uiState.hwnd, nullptr, FALSE);
+            }
+            break;
+        case A_LOG_LEVEL:
+            if (index >= 0 && index <= 3) {
+                uiState.logLevel = index;
+                loadActivityLog();
+                InvalidateRect(uiState.hwnd, nullptr, FALSE);
+            }
+            break;
         case A_TAKEOVER: applyTakeover(false); break;
         case A_RESTORE: applyTakeover(true); break;
         case A_ELEVATE: elevate(); break;
         case A_CLEAR:
             uiState.ctx->engine->flushCache();
+            activity::info("配置", "DNS 缓存已清空");
             toast(L"缓存已清空");
             break;
         case A_QUIT: DestroyWindow(uiState.hwnd); break;
@@ -3307,15 +3910,22 @@ void onAction(int kind, int index) {
         case A_APP_TOGGLE:
         case A_DOM_TOGGLE: {
             bool app = kind == A_APP_TOGGLE;
-            std::string err;
+            std::string err, match;
+            bool enabled = false;
             uiState.ctx->cfg->update(
                 [&](Config &c) {
                     auto &rules = app ? c.appRules : c.domainRules;
-                    if (index >= 0 && index < (int)rules.size()) rules[index].enabled = !rules[index].enabled;
+                    if (index >= 0 && index < (int)rules.size()) {
+                        rules[index].enabled = !rules[index].enabled;
+                        match = rules[index].match;
+                        enabled = rules[index].enabled;
+                    }
                     return true;
                 },
                 err);
             refreshData();
+            activity::info("规则", std::string(app ? "应用" : "域名") + "规则" +
+                                      (enabled ? "已启用" : "已停用") + " match=" + match);
             InvalidateRect(uiState.hwnd, nullptr, FALSE);
             break;
         }
@@ -3325,16 +3935,20 @@ void onAction(int kind, int index) {
             if (MessageBoxW(uiState.hwnd, app ? L"删除这条应用规则？" : L"删除这条域名规则？", L"DNS Pilot",
                             MB_YESNO | MB_ICONQUESTION) != IDYES)
                 return;
-            std::string err;
+            std::string err, match;
             uiState.ctx->cfg->update(
                 [&](Config &c) {
                     auto &rules = app ? c.appRules : c.domainRules;
-                    if (index >= 0 && index < (int)rules.size()) rules.erase(rules.begin() + index);
+                    if (index >= 0 && index < (int)rules.size()) {
+                        match = rules[index].match;
+                        rules.erase(rules.begin() + index);
+                    }
                     cleanupAutoProfiles(c);
                     return true;
                 },
                 err);
             refreshData();
+            activity::info("规则", std::string(app ? "应用" : "域名") + "规则已删除 match=" + match);
             toast(L"规则已删除");
             InvalidateRect(uiState.hwnd, nullptr, FALSE);
             break;
@@ -3343,6 +3957,7 @@ void onAction(int kind, int index) {
             if (index < 0 || index >= (int)uiState.cfg.profiles.size()) return;
             const Profile &p = uiState.cfg.profiles[index];
             if (p.id == "system") return;
+            std::string delName = p.name;
             if (MessageBoxW(uiState.hwnd, L"删除该 DNS 配置？引用它的规则会改为默认配置。", L"DNS Pilot",
                             MB_YESNO | MB_ICONQUESTION) != IDYES)
                 return;
@@ -3362,6 +3977,7 @@ void onAction(int kind, int index) {
                 },
                 err);
             refreshData();
+            activity::info("配置", "DNS 配置已删除 名称=" + delName);
             toast(L"DNS 配置已删除");
             InvalidateRect(uiState.hwnd, nullptr, FALSE);
             break;
@@ -3371,10 +3987,12 @@ void onAction(int kind, int index) {
             auto b = uiState.browsers[index];
             std::string msg, backup;
             if (!browsers::apply(b.browser, b.folder, "", true, msg, backup)) {
+                activity::warn("浏览器", "恢复默认失败 " + b.browserName + "/" + b.name + "：" + msg);
                 msgErr(uiState.hwnd, util::w(msg));
                 return;
             }
             refreshBrowsers();
+            activity::info("浏览器", "恢复默认 " + b.browserName + "/" + b.name);
             toast(L"已恢复浏览器默认 DNS");
             InvalidateRect(uiState.hwnd, nullptr, FALSE);
             break;
@@ -3428,6 +4046,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (util::nowMs() - uiState.lastAdapter > 2000) {
                     uiState.adapters = SystemDns::adapters();
                     uiState.lastAdapter = util::nowMs();
+                    updateTakeoverCounts();
+                    maybeRepairTakeover();
+                }
+                // 活动日志页：每 3 秒检查一次文件指纹，有新增才重读，保留滚动位置；最小化时暂停
+                if (uiState.page == 8 && !IsIconic(hwnd) &&
+                    util::nowMs() - uiState.lastLogCheck >= 3000) {
+                    uiState.lastLogCheck = util::nowMs();
+                    if (activity::stamp() != uiState.logStamp) loadActivityLog(true);
                 }
                 if (uiState.page == 0 && uiState.chart) {
                     std::wstring label = L"合计 " + std::to_wstring(uiState.stats.total) + L" 次";
@@ -3492,6 +4118,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         uiState.scroll[uiState.page] = 0;
                         if (uiState.page == 4) refreshBrowsers();
                         if (uiState.page == 5) uiState.adapters = SystemDns::adapters();
+                        if (uiState.page == 8) loadActivityLog();
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                     return 0;

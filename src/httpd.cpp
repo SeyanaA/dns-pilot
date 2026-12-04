@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "browsers.h"
+#include "activity.h"
 #include "web_asset.h"
 
 static bool hSendAll(SOCKET s, const void *data, size_t len) {
@@ -484,6 +485,12 @@ std::string Httpd::route(const std::string &method, const std::string &path,
             status = 400;
             return errJson(err).dump();
         }
+        {
+            std::string m;
+            const js::Value *r = b.get("rule");
+            if (r) m = r->s("match");
+            activity::info("规则", std::string("Web 面板 ") + path + " op=" + b.s("op") + " match=" + m);
+        }
         status = 200;
         return okJson().dump();
     }
@@ -500,6 +507,12 @@ std::string Httpd::route(const std::string &method, const std::string &path,
         if (!ok) {
             status = 400;
             return errJson(err).dump();
+        }
+        {
+            std::string name;
+            const js::Value *p = b.get("profile");
+            if (p) name = p->s("name");
+            activity::info("配置", "Web 面板 " + b.s("op") + " DNS 配置 名称=" + name);
         }
         status = 200;
         return okJson().dump();
@@ -585,6 +598,9 @@ std::string Httpd::route(const std::string &method, const std::string &path,
             }
         }
         (void)before;
+        activity::info("配置", std::string("Web 面板保存设置") + (needsRestart ? "（需重启）" : ""));
+        if (proxyToggle)
+            activity::info("代理", proxyEnable ? "Web 面板启用代理" : "Web 面板停用代理");
         js::Value v = okJson();
         v["needsRestart"] = js::Value::boolV(needsRestart);
         if (needsRestart) v["message"] = js::Value::strV("端口修改已保存，重启程序后生效");
@@ -602,16 +618,19 @@ std::string Httpd::route(const std::string &method, const std::string &path,
         std::string action = b.s("action");
         if (action == "apply") {
             if (!util::isAdmin()) {
+                activity::warn("接管", "Web 面板接管被拒绝：非管理员");
                 status = 403;
                 auto v = errJson("需要管理员权限");
                 v["hint"] = js::Value::strV("请点击“提权重启”，在 UAC 确认后由管理员实例接管");
                 return v.dump();
             }
             if (cfg_.takeover().active) {
+                activity::warn("接管", "Web 面板接管被拒绝：已接管");
                 status = 400;
                 return errJson("系统 DNS 已接管；请先恢复原 DNS，避免用 127.0.0.1 覆盖原始备份").dump();
             }
             if (cfg_.resolver().port != 53) {
+                activity::warn("接管", "Web 面板接管被拒绝：解析端口不是 53");
                 status = 400;
                 return errJson("系统接管要求解析端口为 53（当前为 " + std::to_string(cfg_.resolver().port) +
                                "），请修改端口后重启")
@@ -619,6 +638,7 @@ std::string Httpd::route(const std::string &method, const std::string &path,
             }
             std::string terr;
             if (!engine_.selfTest(terr)) {
+                activity::error("接管", "Web 面板接管被拒绝：自检失败 " + terr);
                 status = 400;
                 return errJson("自检失败，已拒绝接管系统 DNS：" + terr).dump();
             }
@@ -626,6 +646,7 @@ std::string Httpd::route(const std::string &method, const std::string &path,
             TakeoverResult res;
             bool ok = SystemDns::apply(engine_.ipv6Ready(), backup, res);
             if (!ok) {
+                activity::error("接管", "Web 面板接管失败：" + res.message);
                 status = 400;
                 auto v = errJson(res.message.empty() ? "接管失败" : res.message);
                 js::Value errs = js::Value::arrV();
@@ -634,6 +655,7 @@ std::string Httpd::route(const std::string &method, const std::string &path,
                 return v.dump();
             }
             cfg_.setTakeover(true, backup);
+            activity::info("接管", "Web 面板接管成功 备份=" + std::to_string(backup.size()) + " 项");
             auto v = okJson();
             v["message"] = js::Value::strV(res.message);
             js::Value errs = js::Value::arrV();
@@ -644,11 +666,13 @@ std::string Httpd::route(const std::string &method, const std::string &path,
         }
         if (action == "restore") {
             if (!util::isAdmin()) {
+                activity::warn("接管", "Web 面板恢复被拒绝：非管理员");
                 status = 403;
                 return errJson("需要管理员权限").dump();
             }
             TakeoverCfg tk = cfg_.takeover();
             if (tk.backup.empty()) {
+                activity::warn("接管", "Web 面板恢复被拒绝：没有备份");
                 status = 400;
                 return errJson("没有可恢复的 DNS 备份").dump();
             }
@@ -659,7 +683,12 @@ std::string Httpd::route(const std::string &method, const std::string &path,
                     for (auto &s : p.servers)
                         if (!util::isLoopbackHost(s)) fallback.push_back(s);
             bool ok = SystemDns::restore(tk.backup, res, fallback);
-            if (ok) cfg_.setTakeover(false, {});
+            if (ok) {
+                cfg_.setTakeover(false, {});
+                activity::info("接管", "Web 面板恢复成功");
+            } else {
+                activity::error("接管", "Web 面板恢复失败：" + res.message);
+            }
             auto v = ok ? okJson() : errJson(res.message);
             v["message"] = js::Value::strV(res.message);
             js::Value errs = js::Value::arrV();

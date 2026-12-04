@@ -14,7 +14,7 @@ Unicode true
 !define LANG_EN 1033
 
 !define APP_NAME "DNS Pilot"
-!define APP_VERSION "1.1.4"
+!define APP_VERSION "1.1.8"
 !define APP_EXE "dnspilot.exe"
 !define APP_PUBLISHER "DNS Pilot"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DNSPilot"
@@ -31,7 +31,7 @@ ManifestDPIAware true
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "1.1.4.0"
+VIProductVersion "1.1.8.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "FileDescription" "${APP_NAME} 安装程序"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
@@ -97,8 +97,8 @@ Section "$(STR_SEC_MAIN)" SecMain
     WriteUninstaller "$INSTDIR\uninstall.exe"
 
     CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-    CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR" 0
-    CreateShortcut "$SMPROGRAMS\${APP_NAME}\$(STR_UNINST_SHORTCUT).lnk" "$INSTDIR\uninstall.exe"
+    CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+    CreateShortcut "$SMPROGRAMS\${APP_NAME}\$(STR_UNINST_SHORTCUT).lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\${APP_EXE}" 0
 
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "${APP_NAME}"
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
@@ -113,7 +113,7 @@ Section "$(STR_SEC_MAIN)" SecMain
 SectionEnd
 
 Section "$(STR_SEC_DESKTOP)" SecDesktop
-    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR" 0
+    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
@@ -145,6 +145,7 @@ Section "Uninstall"
     Delete "$INSTDIR\dnspilot.json"
     Delete "$INSTDIR\dnspilot.log"
     Delete "$INSTDIR\dnspilot.pdb"
+    RMDir /r "$INSTDIR\logs"
     Delete "$INSTDIR\uninstall.exe"
     RMDir "$INSTDIR"
 

@@ -7,6 +7,7 @@
 #include "engine.h"
 #include "httpd.h"
 #include "ui_native.h"
+#include "activity.h"
 #include "autostart.h"
 #include "model.h"
 #include "proc.h"
@@ -15,7 +16,7 @@
 #include "systemdns.h"
 #include "util.h"
 
-static const char *kVersion = "1.1.4";
+static const char *kVersion = "1.1.8";
 
 struct Options {
     std::string configPath;
@@ -243,24 +244,6 @@ int main(int argc, char **argv) {
         return true;
     }, err);
 
-    // 配置声称已接管，但网卡 DNS 已不含环回地址（被手工改回或系统重启释放）时修正状态
-    {
-        Config c = cfg.snapshot();
-        if (c.takeover.active) {
-            bool loop = false;
-            for (auto &a : SystemDns::adapters()) {
-                if (!a.up) continue;
-                for (auto &ip : a.dns4) if (ip == "127.0.0.1") loop = true;
-                for (auto &ip : a.dns6) if (ip == "::1") loop = true;
-            }
-            if (!loop) {
-                std::string ierr;
-                cfg.update([](Config &x) { x.takeover.active = false; return true; }, ierr);
-                util::logWarn("配置记录为已接管，但网卡 DNS 未指向本机，已将接管状态标记为未接管");
-            }
-        }
-    }
-
     if (opt.takeoverPlan) {
         printf("DNS Pilot %s · 接管计划（仅打印，不执行）\n", kVersion);
         int count = 0;
@@ -327,20 +310,45 @@ int main(int argc, char **argv) {
     util::logInfo("配置文件: " + cfg.path());
     util::logInfo(std::string("运行权限: ") + (util::isAdmin() ? "管理员" : "普通用户"));
 
+    activity::init();
+    {
+        Config snap = cfg.snapshot();
+        std::string line = "版本=" + std::string(kVersion) +
+                           " 权限=" + (util::isAdmin() ? "管理员" : "普通用户") +
+                           " 配置=" + cfg.path() +
+                           " 解析=" + snap.resolver.listen + ":" + std::to_string(snap.resolver.port) +
+                           " 面板=" + std::to_string(snap.resolver.httpPort) +
+                           " 代理=" + (snap.proxy.enabled ? "127.0.0.1:" + std::to_string(snap.proxy.port)
+                                                         : std::string("停用"));
+        if (opt.autostart) line += " 模式=开机自启动";
+        activity::info("启动", line);
+    }
+
     // 开机自启动：管理员启动时自动更新计划任务（自愈路径变化/被删）；普通权限只检查
     if (cfg.snapshot().ui.autoStart) {
         if (util::isAdmin()) {
             std::string amsg;
-            if (autostart::enable(amsg)) util::logInfo("开机自启动任务已更新");
-            else util::logWarn("更新开机自启动任务失败：" + amsg);
+            if (autostart::enable(amsg)) {
+                util::logInfo("开机自启动任务已更新");
+                activity::info("系统", "开机自启动任务已更新");
+            } else {
+                util::logWarn("更新开机自启动任务失败：" + amsg);
+                activity::warn("系统", "更新开机自启动任务失败：" + amsg);
+            }
         } else if (!autostart::taskExists()) {
             util::logWarn("配置已开启开机自启动，但计划任务不存在；请以管理员身份重启后重新保存设置");
+            activity::warn("系统", "开机自启动已开启但计划任务不存在");
         }
     } else if (util::isAdmin() && autostart::taskExists()) {
         // 配置已关闭但任务残留（例如上次关闭时权限不足）：管理员启动时清理
         std::string amsg;
-        if (autostart::disable(amsg)) util::logInfo("已清理残留的开机自启动任务");
-        else util::logWarn("清理开机自启动任务失败：" + amsg);
+        if (autostart::disable(amsg)) {
+            util::logInfo("已清理残留的开机自启动任务");
+            activity::info("系统", "已清理残留的开机自启动任务");
+        } else {
+            util::logWarn("清理开机自启动任务失败：" + amsg);
+            activity::warn("系统", "清理开机自启动任务失败：" + amsg);
+        }
     }
 
     Stats stats;
@@ -349,6 +357,7 @@ int main(int argc, char **argv) {
     Engine engine(cfg, stats, proc, cache);
     if (!engine.start(err)) {
         util::logError(err);
+        activity::error("系统", "解析器启动失败：" + err);
         printf("\n启动失败：%s\n", err.c_str());
         return 1;
     }
@@ -356,33 +365,67 @@ int main(int argc, char **argv) {
     Proxy proxy(engine, cfg, proc);
     if (cfg.proxy().enabled) {
         std::string perr;
-        if (!proxy.start(perr)) util::logWarn("应用代理启动失败：" + perr);
+        if (!proxy.start(perr)) {
+            util::logWarn("应用代理启动失败：" + perr);
+            activity::warn("代理", "代理启动失败：" + perr);
+        } else {
+            activity::info("代理", "代理已监听 127.0.0.1:" + std::to_string(cfg.proxy().port));
+        }
     }
 
     Httpd httpd(engine, cfg, stats, proxy, kVersion, relaunchArgs, [] { util::quitFlag() = true; });
     std::string herr;
     if (!httpd.start(herr)) {
         util::logError(herr);
+        activity::error("系统", "面板启动失败：" + herr);
         printf("启动失败：%s\n", herr.c_str());
         engine.stop();
         return 1;
     }
 
-    // 启动时自动接管（ui.autoTakeover）与命令行 --takeover 共用同一套检查
+    // 启动时自动接管（ui.autoTakeover）、上次接管复核与命令行 --takeover 共用同一套检查
     std::string autoTakeoverNotice;
     auto attemptTakeover = [&](bool retry, const char *source) {
+        Config snap = cfg.snapshot();
+        bool wasActive = snap.takeover.active;
+        TakeoverState ts;
+        if (wasActive) {
+            ts = SystemDns::state(snap.takeover.backup);
+            if (ts.expected == 0 && retry) {
+                // 登录初期网卡可能还没就绪；短暂等待后再判断，避免误判
+                for (int i = 0; i < 10; i++) {
+                    Sleep(1000);
+                    ts = SystemDns::state(snap.takeover.backup);
+                    if (ts.expected > 0) break;
+                }
+            }
+            std::string ratio = "IPv4 " + std::to_string(ts.taken) + "/" + std::to_string(ts.expected);
+            if (ts.expected6 > 0)
+                ratio += " · IPv6 " + std::to_string(ts.taken6) + "/" + std::to_string(ts.expected6);
+            if (ts.expected == 0) {
+                util::logWarn(std::string(source) +
+                              "：暂未发现已启用的 IPv4 网卡，保持接管状态等待界面复核");
+                activity::warn("接管", std::string(source) + "：暂未发现网卡，保持状态等待复核");
+                return false;
+            }
+            if (ts.effective()) {
+                util::logInfo(std::string(source) + "：系统 DNS 已接管且 " + ratio + " 生效，跳过");
+                activity::info("接管", std::string(source) + "：接管有效（" + ratio + "），跳过");
+                return false;
+            }
+            util::logWarn(std::string(source) + "：接管不完整（" + ratio + "），尝试修复");
+            activity::warn("接管", std::string(source) + "：接管不完整（" + ratio + "），尝试修复");
+        }
         if (!util::isAdmin()) {
             util::logWarn(std::string(source) + "：需要管理员权限，已跳过（可用“以管理员身份重启”）");
+            activity::warn("接管", std::string(source) + "：需要管理员权限，已跳过");
             autoTakeoverNotice = "自动接管需要管理员权限，已跳过";
             return false;
         }
-        if (cfg.takeover().active) {
-            util::logInfo(std::string(source) + "：系统 DNS 已接管，跳过");
-            return false;
-        }
-        if (cfg.resolver().port != 53) {
+        if (snap.resolver.port != 53) {
             util::logWarn(std::string(source) + "：接管要求解析端口为 53，当前为 " +
-                          std::to_string(cfg.resolver().port));
+                          std::to_string(snap.resolver.port));
+            activity::warn("接管", std::string(source) + "：解析端口不是 53，已跳过");
             autoTakeoverNotice = "自动接管需要解析端口 53，已跳过";
             return false;
         }
@@ -390,33 +433,75 @@ int main(int argc, char **argv) {
         std::string terr;
         for (int i = 0; i < attempts; i++) {
             if (engine.selfTest(terr)) {
+                if (wasActive) {
+                    // 配置记录为已接管，但实际网卡只恢复了一部分：保留原备份，补齐未接管的网卡
+                    std::vector<TakeoverBackup> backup = snap.takeover.backup;
+                    TakeoverResult res;
+                    if (SystemDns::repair(backup, engine.ipv6Ready(), res)) {
+                        cfg.setTakeover(true, backup);
+                        util::logInfo(res.message);
+                        activity::info("接管", "复核修复成功 备份=" + std::to_string(backup.size()) +
+                                                   " 项 " + res.message);
+                        return true;
+                    }
+                    util::logError("复核修复失败：" + res.message);
+                    activity::error("接管", "复核修复失败：" + res.message);
+                    autoTakeoverNotice = "接管状态异常，修复失败";
+                    return false;
+                }
                 std::vector<TakeoverBackup> backup;
                 TakeoverResult res;
                 if (SystemDns::apply(engine.ipv6Ready(), backup, res)) {
                     cfg.setTakeover(true, backup);
                     util::logInfo(res.message);
+                    activity::info("接管", "成功 备份=" + std::to_string(backup.size()) + " 项 " + res.message);
                     return true;
                 }
                 util::logError("接管失败：" + res.message);
+                activity::error("接管", "失败：" + res.message);
                 autoTakeoverNotice = "自动接管失败：" + res.message;
                 return false;
             }
             if (i + 1 < attempts) {
                 util::logWarn("自检失败，2 秒后重试：" + terr);
+                activity::warn("接管", "自检失败，2 秒后重试：" + terr);
                 Sleep(2000);
             }
         }
         util::logError("自检失败，未接管系统 DNS：" + terr);
+        activity::error("接管", "自检失败，未接管：" + terr);
         autoTakeoverNotice = "自动接管失败：解析自检未通过";
         return false;
     };
 
+    bool autoTakeover = cfg.snapshot().ui.autoTakeover;
+    bool takeoverRecorded = cfg.takeover().active;
     if (opt.takeover) {
         attemptTakeover(false, "命令行 --takeover");
-    } else if (cfg.snapshot().ui.autoTakeover) {
+    } else if (takeoverRecorded) {
+        attemptTakeover(true, "启动复核");
+    } else if (autoTakeover) {
         util::logInfo("已开启启动时自动接管系统 DNS");
         attemptTakeover(true, "启动时自动接管");
     }
+
+    // 每 5 分钟写一条活动摘要；退出时再写最终摘要
+    auto summaryLine = [&](const char *prefix) {
+        UiStats s = stats.view(0);
+        char rate[32];
+        std::snprintf(rate, sizeof(rate), "%.1f", s.hitRate * 100.0);
+        return std::string(prefix) + " 查询=" + std::to_string(s.total) +
+               " 失败=" + std::to_string(s.failures) + " 缓存命中=" + std::to_string(s.cacheHits) +
+               " 命中率=" + rate + "% 平均延迟=" + std::to_string((int)s.avgLatency) +
+               "ms 代理连接=" + std::to_string(s.proxyConns);
+    };
+    std::thread summaryThread([&] {
+        while (!util::quitFlag()) {
+            for (int i = 0; i < 300 && !util::quitFlag(); ++i) Sleep(1000);
+            if (util::quitFlag()) break;
+            activity::info("摘要", summaryLine("5分钟"));
+        }
+    });
 
     printf("\n");
     printf("  DNS Pilot %s  ·  按应用 / 按域名 DNS 路由\n", kVersion);
@@ -459,20 +544,27 @@ int main(int argc, char **argv) {
         while (!util::quitFlag()) Sleep(200);
     }
     util::logInfo("正在退出…");
+    activity::info("退出", "正在退出");
     if (cfg.takeover().active && cfg.restoreOnExit()) {
         TakeoverCfg tk = cfg.takeover();
         TakeoverResult res;
         if (SystemDns::restore(tk.backup, res, systemFallback(cfg.snapshot()))) {
             cfg.setTakeover(false, {});
             util::logInfo(res.message);
+            activity::info("接管", "退出恢复成功：" + res.message);
         } else {
             util::logWarn("恢复系统 DNS 失败：" + res.message +
                           "；请以管理员运行 dnspilot.exe --restore");
+            activity::error("接管", "退出恢复失败：" + res.message);
         }
     }
+    activity::info("摘要", summaryLine("退出"));
+    summaryThread.join();
     httpd.stop();
     proxy.stop();
+    if (cfg.proxy().enabled) activity::info("代理", "代理已停止");
     engine.stop();
+    activity::shutdown();
     WSACleanup();
     return 0;
 }
