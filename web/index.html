@@ -595,9 +595,12 @@
       </div>
       <div class="actions" style="margin:0; padding:0 14px 12px">
         <button class="btn sm" id="hostsRefreshBtn">刷新</button>
+        <button class="btn sm" id="hostsExportBtn">导出…</button>
+        <button class="btn sm" id="hostsImportBtn">导入…</button>
         <button class="btn sm" id="hostsRestoreBtn" disabled>恢复上次备份</button>
         <button class="btn primary sm" id="hostsElevateBtn" style="display:none">以管理员身份重启</button>
         <span class="muted" id="hostsBackupHint" style="font-size:11.5px; align-self:center"></span>
+        <input type="file" id="hostImportFile" accept=".json,.txt,.hosts,application/json,text/plain" style="display:none" />
       </div>
       <div class="table-wrap" style="max-height:360px">
         <table>
@@ -994,6 +997,7 @@ function renderHosts(){
     $('#hostsHint').textContent = d.readonly ? '请先取消 hosts 文件的只读属性。' : '点击“以管理员身份重启”，在 UAC 确认后即可修改 hosts。';
   }
   $('#hostsElevateBtn').style.display = d.admin ? 'none' : '';
+  $('#hostsExportBtn').disabled = !d.readable;
   $('#hostsRestoreBtn').disabled = !d.lastBackup || !d.writable;
   const lastBk = d.lastBackup ? String(d.lastBackup).split(/[\\/]/).pop() : '';
   $('#hostsBackupHint').textContent = lastBk ? ('最近备份：' + lastBk) : (d.readable ? '尚无备份' : '');
@@ -1351,6 +1355,54 @@ $('#hostsElevateBtn').addEventListener('click', () => {
 $('#hostCancelEditBtn').addEventListener('click', () => {
   resetHostForm();
   if (hostsData) renderHosts();
+});
+
+$('#hostsExportBtn').addEventListener('click', async () => {
+  try {
+    const res = await fetch('/api/hosts/export');
+    const text = await res.text();
+    if (!res.ok) {
+      let msg = 'HTTP ' + res.status;
+      try { msg = JSON.parse(text).error || msg; } catch(e) {}
+      throw new Error(msg);
+    }
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const name = `dnspilot-hosts-${d.getFullYear()}${pad(d.getMonth()+1)}${pad(d.getDate())}.json`;
+    const blob = new Blob([text], {type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    toast('HOSTS 映射已导出', name);
+  } catch(e){ toast('导出失败', e.message, 'err'); }
+});
+
+$('#hostsImportBtn').addEventListener('click', () => {
+  const input = $('#hostImportFile');
+  if (input) input.click();
+});
+
+$('#hostImportFile').addEventListener('change', async ev => {
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const r = await api('/api/hosts', {method:'POST', body: JSON.stringify({op:'import', content:text, rev: hostsData ? hostsData.rev : ''})});
+    if (!r.ok) throw new Error(r.error || '导入失败');
+    hostsData = r;
+    resetHostForm();
+    renderHosts();
+    const im = r.imported || {};
+    toast('HOSTS 导入完成', `新增 ${im.added || 0} · 跳过 ${im.skipped || 0} · 无效 ${im.invalid || 0}`);
+  } catch(e){
+    toast('导入失败', e.message, 'err');
+    await loadHosts();
+  }
 });
 
 $('#hostsRestoreBtn').addEventListener('click', async () => {

@@ -7,6 +7,7 @@
 #include <mutex>
 
 #include "activity.h"
+#include "json.h"
 #include "systemdns.h"
 #include "util.h"
 
@@ -579,6 +580,152 @@ Result finishWithInfo(Result r, Info *out) {
     return r;
 }
 
+struct ImportItem {
+    std::string ip;
+    std::vector<std::string> names;
+    std::string comment;
+    bool enabled = true;
+};
+
+void addImportDetail(ImportStats &stats, const std::string &msg) {
+    if (stats.details.size() >= 20) return;
+    stats.details.push_back(msg.size() > 200 ? msg.substr(0, 200) : msg);
+}
+
+std::string jsonNamesText(const js::Value &e) {
+    const js::Value *nv = e.get("names");
+    if (!nv) nv = e.get("hosts");
+    if (!nv) return "";
+    if (nv->isStr()) return nv->str;
+    if (nv->isArr()) {
+        std::string out;
+        for (auto &x : nv->arr) {
+            if (!x.isStr()) continue;
+            if (!out.empty()) out += ' ';
+            out += x.str;
+        }
+        return out;
+    }
+    return "";
+}
+
+// 导入内容：DNS Pilot HOSTS 导出 JSON，或普通 hosts 文本（逐行解析）
+bool parseImportContent(const std::string &rawIn, std::vector<ImportItem> &items, ImportStats &stats,
+                        std::string &err) {
+    std::string raw = rawIn;
+    if (raw.size() >= 2) {
+        unsigned char a = (unsigned char)raw[0], b = (unsigned char)raw[1];
+        if ((a == 0xFF && b == 0xFE) || (a == 0xFE && b == 0xFF)) {
+            err = "不支持 UTF-16 编码的导入文件，请另存为 UTF-8";
+            return false;
+        }
+    }
+    if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB &&
+        (unsigned char)raw[2] == 0xBF)
+        raw.erase(0, 3);
+    std::string trimmed = util::trim(raw);
+    if (trimmed.empty()) {
+        err = "导入文件为空";
+        return false;
+    }
+
+    if (trimmed.front() == '{') {
+        js::Value v;
+        std::string perr;
+        if (!js::Value::parse(raw, v, perr)) {
+            err = "JSON 解析失败：" + perr;
+            return false;
+        }
+        if (!v.isObj()) {
+            err = "JSON 根节点不是对象";
+            return false;
+        }
+        std::string fmt = util::trim(v.s("format"));
+        if (!fmt.empty() && fmt != "dnspilot-hosts-export") {
+            err = "不是 DNS Pilot HOSTS 导出文件";
+            return false;
+        }
+        const js::Value *arr = v.get("entries");
+        if (!arr || !arr->isArr()) {
+            err = "HOSTS 导出文件缺少 entries 数组";
+            return false;
+        }
+        if (arr->arr.size() > 5000) {
+            err = "导入条目过多（最多 5000 条）";
+            return false;
+        }
+        int idx = 0;
+        for (auto &e : arr->arr) {
+            idx++;
+            if (!e.isObj()) {
+                stats.invalid++;
+                addImportDetail(stats, "第 " + std::to_string(idx) + " 条不是对象");
+                continue;
+            }
+            std::string ipOut, commentOut, nerr;
+            std::vector<std::string> namesOut;
+            if (!normalizeEntry(e.s("ip"), jsonNamesText(e), e.s("comment"), ipOut, namesOut, commentOut,
+                                nerr)) {
+                stats.invalid++;
+                addImportDetail(stats, "第 " + std::to_string(idx) + " 条：" + nerr);
+                continue;
+            }
+            ImportItem it;
+            it.ip = ipOut;
+            it.names = namesOut;
+            it.comment = commentOut;
+            it.enabled = e.bv("enabled", true);
+            items.push_back(std::move(it));
+        }
+        if (items.empty() && stats.invalid == 0) {
+            err = "导出文件中没有映射条目";
+            return false;
+        }
+        return true;
+    }
+
+    size_t i = 0;
+    int lineNo = 0;
+    while (i < raw.size()) {
+        lineNo++;
+        size_t nl = raw.find('\n', i);
+        std::string line = nl == std::string::npos ? raw.substr(i) : raw.substr(i, nl - i);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        i = nl == std::string::npos ? raw.size() : nl + 1;
+        if ((int)(items.size() + stats.invalid) > 5000) {
+            err = "导入条目过多（最多 5000 条）";
+            return false;
+        }
+        Entry e;
+        if (!parseEntryText(line, e)) {
+            std::string t = util::trim(line);
+            if (!t.empty() && t.front() != '#') {
+                stats.invalid++;
+                addImportDetail(stats, "第 " + std::to_string(lineNo) + " 行无法识别");
+            }
+            continue;
+        }
+        std::string ipOut, commentOut, nerr;
+        std::vector<std::string> namesOut;
+        if (!normalizeEntry(e.ip, joinNames(e.names), e.comment, ipOut, namesOut, commentOut, nerr)) {
+            stats.invalid++;
+            addImportDetail(stats, "第 " + std::to_string(lineNo) + " 行：" + nerr);
+            continue;
+        }
+        ImportItem it;
+        it.ip = ipOut;
+        it.names = namesOut;
+        it.comment = commentOut;
+        it.enabled = e.enabled;
+        items.push_back(std::move(it));
+    }
+    if (items.empty() && stats.invalid == 0) {
+        err = "没有可导入的映射（文件为空或只有注释）";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 std::string defaultPath() {
@@ -826,6 +973,144 @@ Result restoreLast(const std::string &expectRev, Info *out) {
     r.ok = true;
     r.status = 200;
     r.info = inspectUnlocked();
+    return finishWithInfo(std::move(r), out);
+}
+
+ExportResult exportBundle(const std::string &appVersion) {
+    ExportResult out;
+    std::lock_guard<std::mutex> lock(g_mu);
+    LoadOutcome lo = loadState(false);
+    if (!lo.docOk) {
+        out.error = lo.info.error.empty() ? "hosts 文件无法读取" : lo.info.error;
+        return out;
+    }
+    auto v = js::Value::objV();
+    v["format"] = js::Value::strV("dnspilot-hosts-export");
+    v["version"] = js::Value::numV(1);
+    v["appVersion"] = js::Value::strV(appVersion);
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char when[32];
+    std::snprintf(when, sizeof(when), "%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
+                  st.wHour, st.wMinute, st.wSecond);
+    v["exportedAt"] = js::Value::strV(when);
+    js::Value arr = js::Value::arrV();
+    for (auto &ln : lo.doc.lines) {
+        if (!ln.isEntry) continue;
+        auto o = js::Value::objV();
+        o["ip"] = js::Value::strV(ln.entry.ip);
+        js::Value names = js::Value::arrV();
+        for (auto &n : ln.entry.names) names.arr.push_back(js::Value::strV(n));
+        o["names"] = names;
+        o["comment"] = js::Value::strV(ln.entry.comment);
+        o["enabled"] = js::Value::boolV(ln.entry.enabled);
+        arr.arr.push_back(o);
+    }
+    out.count = (int)arr.arr.size();
+    v["entries"] = arr;
+    out.text = v.dump(2) + "\n";
+    out.ok = true;
+    return out;
+}
+
+Result importText(const std::string &content, const std::string &expectRev, Info *out) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    LoadOutcome lo = loadState(false);
+    Info &info = lo.info;
+    std::vector<ImportItem> items;
+    ImportStats stats;
+    auto fail = [&](int status, const std::string &msg) -> Result {
+        Result r;
+        r.ok = false;
+        r.status = status;
+        r.error = msg;
+        r.info = inspectUnlocked();
+        r.importStats = stats;
+        activity::warn("HOSTS", "导入映射失败：" + msg);
+        util::logWarn("HOSTS 导入映射失败：" + msg);
+        return r;
+    };
+    bool canWrite = info.admin || customPathActive();
+    if (!canWrite)
+        return finishWithInfo(
+            fail(403, "修改 hosts 文件需要管理员权限。请点击“以管理员身份重启”，在 UAC 确认后重试。"), out);
+    if (!lo.docOk)
+        return finishWithInfo(fail(400, info.error.empty() ? "hosts 文件无法读取" : info.error), out);
+    if (info.readonly)
+        return finishWithInfo(fail(403, "hosts 文件为只读属性，请先取消只读属性后再修改"), out);
+    if (!expectRev.empty() && expectRev != info.rev)
+        return finishWithInfo(fail(409, "hosts 文件已被外部修改，请刷新后重试"), out);
+    if (content.size() > 4 * 1024 * 1024)
+        return finishWithInfo(fail(400, "导入文件过大（最多 4MB）"), out);
+
+    std::string perr;
+    if (!parseImportContent(content, items, stats, perr)) return finishWithInfo(fail(400, perr), out);
+    if (items.empty()) {
+        std::string msg = "文件中没有可导入的有效映射";
+        if (stats.invalid > 0) msg += "（无效 " + std::to_string(stats.invalid) + " 条）";
+        return finishWithInfo(fail(400, msg), out);
+    }
+
+    Doc doc = lo.doc;
+    for (auto &it : items) {
+        int cl = 0;
+        std::string cname, cip;
+        if (hostConflict(doc, -1, it.names, cl, cname, cip)) {
+            stats.skipped++;
+            addImportDetail(stats, "跳过 " + joinNamesComma(it.names) + "：已存在于第 " +
+                                       std::to_string(cl) + " 行（映射到 " + cip + "）");
+            continue;
+        }
+        Line ln;
+        ln.isEntry = true;
+        ln.dirty = true;
+        ln.entry.ip = it.ip;
+        ln.entry.names = it.names;
+        ln.entry.comment = it.comment;
+        ln.entry.enabled = it.enabled;
+        ln.entry.line = (int)doc.lines.size();
+        if (!doc.lines.empty() && doc.lines.back().eol.empty()) doc.lines.back().eol = doc.eol;
+        ln.eol = doc.eol;
+        doc.lines.push_back(std::move(ln));
+        stats.added++;
+        if (!it.enabled) stats.disabled++;
+    }
+
+    if (stats.added == 0) {
+        Result r;
+        r.ok = true;
+        r.status = 200;
+        r.info = inspectUnlocked();
+        r.importStats = stats;
+        activity::info("HOSTS", "导入映射 新增=0 跳过=" + std::to_string(stats.skipped) +
+                                   " 无效=" + std::to_string(stats.invalid));
+        util::logInfo("HOSTS 导入映射 新增=0 跳过=" + std::to_string(stats.skipped) +
+                      " 无效=" + std::to_string(stats.invalid));
+        return finishWithInfo(std::move(r), out);
+    }
+
+    std::string outText = serializeDoc(doc);
+    if (outText.size() > kMaxFileBytes)
+        return finishWithInfo(fail(400, "hosts 文件内容过大（超过 8MB），已取消写入"), out);
+    std::string bkErr, bkPath;
+    if (!createBackup(lo.raw, bkPath, bkErr))
+        return finishWithInfo(fail(500, "无法备份 hosts 文件，已取消导入：" + bkErr), out);
+    std::string werr;
+    if (!atomicWrite(info.path, outText, werr)) return finishWithInfo(fail(500, werr), out);
+
+    SystemDns::flushDns();
+    std::string summary = "导入映射 新增=" + std::to_string(stats.added) +
+                          " 跳过=" + std::to_string(stats.skipped) +
+                          " 无效=" + std::to_string(stats.invalid) +
+                          " 停用=" + std::to_string(stats.disabled);
+    activity::info("HOSTS", summary);
+    util::logInfo("HOSTS " + summary);
+
+    Result r;
+    r.ok = true;
+    r.status = 200;
+    r.info = inspectUnlocked();
+    r.importStats = stats;
     return finishWithInfo(std::move(r), out);
 }
 

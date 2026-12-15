@@ -159,6 +159,8 @@ enum {
     A_HOSTS_REFRESH,
     A_HOSTS_RESTORE_BACKUP,
     A_HOSTS_OPEN_DIR,
+    A_HOSTS_EXPORT,
+    A_HOSTS_IMPORT,
 };
 
 enum { ID_TIMER = 1, ID_CHART = 100 };
@@ -1802,7 +1804,8 @@ void openHostsDialog(int index) {
 }
 
 // 绑定查询：输入域名或网址，只记录到界面状态，不修改配置
-void openDomainLookupDialog() {    std::vector<FormItem> items;
+void openDomainLookupDialog() {
+    std::vector<FormItem> items;
     FormItem f1;
     f1.type = FT_TEXT;
     f1.label = L"域名或网址（例如 netflix.com、https://www.netflix.com/title/1）";
@@ -1829,32 +1832,38 @@ void openDomainLookupDialog() {    std::vector<FormItem> items;
 // ---------------------------------------------------------------- 配置导出 / 导入
 
 std::wstring pickSaveFile(HWND owner, const std::wstring &suggested,
-                          const wchar_t *title = L"导出 DNS 配置与绑定") {
+                          const wchar_t *title = L"导出 DNS 配置与绑定",
+                          const wchar_t *filter =
+                              L"DNS Pilot 配置 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0",
+                          const wchar_t *defExt = L"json") {
     wchar_t buf[MAX_PATH] = {};
     lstrcpynW(buf, suggested.c_str(), MAX_PATH);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"DNS Pilot 配置 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = filter;
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"json";
+    ofn.lpstrDefExt = defExt;
     ofn.lpstrTitle = title;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&ofn)) return L"";
     return buf;
 }
 
-std::wstring pickOpenFile(HWND owner) {
+std::wstring pickOpenFile(HWND owner, bool hostsMode = false) {
     wchar_t buf[MAX_PATH] = {};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"DNS Pilot 配置 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = hostsMode
+                          ? L"HOSTS 映射或 hosts 文件 (*.json;*.txt;*.hosts)\0*.json;*.txt;*.hosts\0"
+                            L"所有文件 (*.*)\0*.*\0"
+                          : L"DNS Pilot 配置 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0";
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"json";
-    ofn.lpstrTitle = L"导入 DNS 配置与绑定";
+    ofn.lpstrDefExt = hostsMode ? L"txt" : L"json";
+    ofn.lpstrTitle = hostsMode ? L"导入 HOSTS 映射" : L"导入 DNS 配置与绑定";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return L"";
     return buf;
@@ -2085,6 +2094,28 @@ void exportConfigFile() {
                               " 文件=" + narrow(path));
     toast(L"已全量导出 " + std::to_wstring(c.profiles.size()) + L" 个 DNS 配置、" +
           std::to_wstring(c.appRules.size() + c.domainRules.size()) + L" 条规则");
+}
+
+void exportHostsFile() {
+    hosts::ExportResult er = hosts::exportBundle(uiState.ctx->version);
+    if (!er.ok) {
+        msgErr(uiState.hwnd, util::w(er.error.empty() ? "导出 HOSTS 映射失败" : er.error));
+        return;
+    }
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t name[64];
+    swprintf(name, 64, L"dnspilot-hosts-%04d%02d%02d.json", st.wYear, st.wMonth, st.wDay);
+    std::wstring path = pickSaveFile(
+        uiState.hwnd, name, L"导出 HOSTS 映射",
+        L"DNS Pilot HOSTS 导出 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0");
+    if (path.empty()) return;
+    if (!util::fileWrite(narrow(path), er.text)) {
+        msgErr(uiState.hwnd, L"无法写入文件：\n" + path);
+        return;
+    }
+    activity::info("HOSTS", "导出映射 数量=" + std::to_string(er.count) + " 文件=" + narrow(path));
+    toast(L"已导出 " + std::to_wstring(er.count) + L" 条 HOSTS 映射");
 }
 
 // ---------------------------------------------------------------- 导出单个配置
@@ -2382,8 +2413,45 @@ bool importConfigPath(const std::wstring &path, HWND owner) {
     return true;
 }
 
-// ---------------------------------------------------------------- 导入配置窗口
-// 点击「导入配置…」打开：提示把导出的 JSON 拖入窗口，或点「选择文件…」。
+bool importHostsPath(const std::wstring &path, HWND owner) {
+    if (path.empty()) return false;
+    std::string text;
+    if (!util::fileRead(narrow(path), text)) {
+        msgErr(owner, L"无法读取文件：\n" + path);
+        return false;
+    }
+    if (uiState.hostsInfo.path.empty()) refreshHosts();
+    hosts::Result r = hosts::importText(text, uiState.hostsInfo.rev);
+    if (!r.info.path.empty()) uiState.hostsInfo = r.info;
+    InvalidateRect(uiState.hwnd, nullptr, FALSE);
+    const auto &st = r.importStats;
+    if (!r.ok) {
+        std::wstring msg = util::w(r.error.empty() ? "导入 HOSTS 映射失败" : r.error);
+        if (st.added || st.skipped || st.invalid)
+            msg += L"\n\n新增 " + std::to_wstring(st.added) + L" · 跳过 " +
+                   std::to_wstring(st.skipped) + L" · 无效 " + std::to_wstring(st.invalid);
+        msgErr(owner, msg);
+        return false;
+    }
+    std::wstring summary = L"导入完成。\n\n新增映射：" + std::to_wstring(st.added) +
+                           L" 条（其中停用 " + std::to_wstring(st.disabled) + L" 条）\n跳过：" +
+                           std::to_wstring(st.skipped) + L" 条（重复/已存在）\n无效：" +
+                           std::to_wstring(st.invalid) + L" 条";
+    if (!st.details.empty()) {
+        summary += L"\n\n";
+        int shown = 0;
+        for (auto &d : st.details) {
+            if (shown++ >= 6) break;
+            summary += L"- " + util::w(d) + L"\n";
+        }
+    }
+    MessageBoxW(owner, summary.c_str(), L"DNS Pilot", MB_OK | MB_ICONINFORMATION);
+    toast(L"已导入 HOSTS 映射：" + std::to_wstring(st.added) + L" 条");
+    return true;
+}
+
+// ---------------------------------------------------------------- 导入配置 / HOSTS 窗口
+// 点击「导入配置…」/「导入…」打开：提示把文件拖入窗口，或点「选择文件…」。
 // 拖放只在这个窗口内生效，主界面不直接接收拖放。
 
 struct ImportDlgState {
@@ -2392,6 +2460,7 @@ struct ImportDlgState {
     RECT btnPick{};
     RECT btnCancel{};
     int hot = 0;  // 1=选择文件，2=取消
+    bool hostsMode = false;
 };
 
 #ifndef WM_COPYGLOBALDATA
@@ -2421,9 +2490,10 @@ std::wstring takeDropPath(HDROP drop, UINT &count) {
 }
 
 void importDlgPickFile(ImportDlgState &st) {
-    std::wstring path = pickOpenFile(st.hwnd);
+    std::wstring path = pickOpenFile(st.hwnd, st.hostsMode);
     if (path.empty()) return;
-    if (importConfigPath(path, st.hwnd)) DestroyWindow(st.hwnd);
+    bool ok = st.hostsMode ? importHostsPath(path, st.hwnd) : importConfigPath(path, st.hwnd);
+    if (ok) DestroyWindow(st.hwnd);
 }
 
 LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2465,14 +2535,25 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SolidBrush bg(kBg);
             g.FillRectangle(&bg, 0, 0, (INT)rc.right, (INT)rc.bottom);
 
-            str(g, L"导入 DNS 配置", uiState.fH2, kText,
+            str(g, st->hostsMode ? L"导入 HOSTS 映射" : L"导入 DNS 配置", uiState.fH2, kText,
                 RectF((REAL)S(28), (REAL)S(20), (REAL)(rc.right - S(56)), (REAL)S(30)));
-            str(g, L"把 DNS Pilot 导出的 JSON 配置文件拖入下方区域，", uiState.fBody, kMuted,
-                RectF((REAL)S(28), (REAL)S(62), (REAL)(rc.right - S(56)), (REAL)S(22)));
-            str(g, L"或点击「选择文件…」从磁盘选择。一次只能导入一个文件。", uiState.fBody, kMuted,
-                RectF((REAL)S(28), (REAL)S(86), (REAL)(rc.right - S(56)), (REAL)S(22)));
-            str(g, L"导入为合并操作：不会删除现有配置，重复项自动跳过。", uiState.fTiny, kDim,
-                RectF((REAL)S(28), (REAL)S(112), (REAL)(rc.right - S(56)), (REAL)S(18)));
+            if (st->hostsMode) {
+                str(g, L"把 DNS Pilot 导出的 HOSTS JSON，或任意 hosts 文本文件拖入下方区域，",
+                    uiState.fBody, kMuted,
+                    RectF((REAL)S(28), (REAL)S(62), (REAL)(rc.right - S(56)), (REAL)S(22)));
+                str(g, L"或点击「选择文件…」从磁盘选择。一次只能导入一个文件。", uiState.fBody,
+                    kMuted, RectF((REAL)S(28), (REAL)S(86), (REAL)(rc.right - S(56)), (REAL)S(22)));
+                str(g, L"导入为合并操作：只新增不存在的映射，重复或无法识别的条目跳过。",
+                    uiState.fTiny, kDim,
+                    RectF((REAL)S(28), (REAL)S(112), (REAL)(rc.right - S(56)), (REAL)S(18)));
+            } else {
+                str(g, L"把 DNS Pilot 导出的 JSON 配置文件拖入下方区域，", uiState.fBody, kMuted,
+                    RectF((REAL)S(28), (REAL)S(62), (REAL)(rc.right - S(56)), (REAL)S(22)));
+                str(g, L"或点击「选择文件…」从磁盘选择。一次只能导入一个文件。", uiState.fBody,
+                    kMuted, RectF((REAL)S(28), (REAL)S(86), (REAL)(rc.right - S(56)), (REAL)S(22)));
+                str(g, L"导入为合并操作：不会删除现有配置，重复项自动跳过。", uiState.fTiny, kDim,
+                    RectF((REAL)S(28), (REAL)S(112), (REAL)(rc.right - S(56)), (REAL)S(18)));
+            }
 
             RECT dz = st->dropZone;
             roundRect(g, RectF((REAL)dz.left, (REAL)dz.top, (REAL)(dz.right - dz.left),
@@ -2482,10 +2563,12 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             dash.SetDashStyle(DashStyleDash);
             g.DrawRectangle(&dash, (INT)(dz.left + S(1)), (INT)(dz.top + S(1)),
                             (INT)(dz.right - dz.left - S(2)), (INT)(dz.bottom - dz.top - S(2)));
-            str(g, L"拖放配置文件到这里", uiState.fBody, kText,
+            str(g, st->hostsMode ? L"拖放 HOSTS 文件到这里" : L"拖放配置文件到这里", uiState.fBody,
+                kText,
                 RectF((REAL)dz.left, (REAL)(dz.top + S(24)), (REAL)(dz.right - dz.left), (REAL)S(26)),
                 StringAlignmentCenter);
-            str(g, L"支持 DNS Pilot 导出的 .json 文件", uiState.fTiny, kDim,
+            str(g, st->hostsMode ? L"支持 .json / .txt / .hosts" : L"支持 DNS Pilot 导出的 .json 文件",
+                uiState.fTiny, kDim,
                 RectF((REAL)dz.left, (REAL)(dz.top + S(54)), (REAL)(dz.right - dz.left), (REAL)S(20)),
                 StringAlignmentCenter);
 
@@ -2546,10 +2629,13 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UINT count = 0;
             std::wstring path = takeDropPath((HDROP)wp, count);
             if (count > 1) {
-                msgErr(hwnd, L"一次只能导入一个配置文件。");
+                msgErr(hwnd, st->hostsMode ? L"一次只能导入一个 HOSTS 文件。" : L"一次只能导入一个配置文件。");
                 return 0;
             }
-            if (!path.empty() && importConfigPath(path, hwnd)) DestroyWindow(hwnd);
+            if (!path.empty()) {
+                bool ok = st->hostsMode ? importHostsPath(path, hwnd) : importConfigPath(path, hwnd);
+                if (ok) DestroyWindow(hwnd);
+            }
             return 0;
         }
         case WM_KEYDOWN:
@@ -2565,7 +2651,7 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void showImportDialog(HWND owner) {
+void showImportDialog(HWND owner, bool hostsMode = false) {
     static bool clsDone = false;
     if (!clsDone) {
         WNDCLASSEXW wc{};
@@ -2581,6 +2667,7 @@ void showImportDialog(HWND owner) {
         clsDone = true;
     }
     ImportDlgState st;
+    st.hostsMode = hostsMode;
     int w = S(560);
     int h = S(380);
     RECT orc;
@@ -2588,7 +2675,8 @@ void showImportDialog(HWND owner) {
     int x = orc.left + ((orc.right - orc.left) - w) / 2;
     int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
     if (y < 20) y = 20;
-    HWND dlg = CreateWindowExW(0, L"DNSPilotImport", L"导入 DNS 配置",
+    HWND dlg = CreateWindowExW(0, L"DNSPilotImport",
+                               hostsMode ? L"导入 HOSTS 映射" : L"导入 DNS 配置",
                                WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, w, h, owner, nullptr,
                                uiState.inst, &st);
     if (!dlg) return;
@@ -2611,7 +2699,13 @@ void showImportDialog(HWND owner) {
 }
 
 void importConfigFile() {
-    showImportDialog(uiState.hwnd);
+    showImportDialog(uiState.hwnd, false);
+}
+
+void importHostsFile() {
+    if (!hostsWritableOrPrompt()) return;
+    refreshHosts();
+    showImportDialog(uiState.hwnd, true);
 }
 
 // ---------------------------------------------------------------- 关闭确认
@@ -4064,7 +4158,9 @@ void paintHosts(Graphics &g, const RECT &content) {
     };
     btn(L"+  添加映射", A_HOSTS_ADD, true, false, 118);
     btn(L"恢复上次备份", A_HOSTS_RESTORE_BACKUP, false, H.lastBackup.empty(), 108);
-    btn(L"打开位置", A_HOSTS_OPEN_DIR, false, false, 88);
+    btn(L"导出…", A_HOSTS_EXPORT, false, false, 72);
+    btn(L"导入…", A_HOSTS_IMPORT, false, false, 72);
+    btn(L"打开位置", A_HOSTS_OPEN_DIR, false, false, 84);
     if (!H.admin) btn(L"以管理员身份重启", A_ELEVATE, true, false, 140);
 
     RECT ref{content.right - S(76), by, content.right, by + bh};
@@ -4254,6 +4350,8 @@ void onAction(int kind, int index) {
             break;
         case A_HOSTS_ADD: openHostsDialog(-1); break;
         case A_HOSTS_EDIT: openHostsDialog(index); break;
+        case A_HOSTS_EXPORT: exportHostsFile(); break;
+        case A_HOSTS_IMPORT: importHostsFile(); break;
         case A_HOSTS_REFRESH:
             refreshHosts();
             toast(L"已刷新 hosts 文件");

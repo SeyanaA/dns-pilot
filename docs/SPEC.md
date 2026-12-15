@@ -41,7 +41,7 @@ Windows 的 DNS 解析有两个事实，决定了必须同时提供多条路径�
 - **编码与 BOM**：配置文件与导入文件按 UTF-8 JSON 读取；允许 UTF-8 BOM，以及 UTF-16 LE/BE BOM（读取时自动转换为 UTF-8），便于用记事本/PowerShell 编辑后直接使用。解析失败时回退默认配置并报告错误；原文件保持不变，直到下一次保存配置。
 - **规则专用 Profile**：规则勾选自定义服务器时自动创建，`provider="auto"`，名称 `<match> · 专用`；规则不再引用时自动清理。
 - **BrowserProfile（不持久化）**：`browser`、`browserName`、`folder`、`path`、`name`、`email`、`running`、`mode`（off/secure/automatic/unknown）、`dohUrl`；读取自浏览器配置文件，写入时直接修改该文件。
-- **HostsEntry（不持久化于配置）**：从系统 hosts 文件解析出的映射行：`line`、`ip`、`names[]`、`comment`、`enabled`；停用行以 `# [dns-pilot-disabled] ` 前缀标记。hosts 文件路径、权限、备份与操作规则见 §9.5。
+- **HostsEntry（不持久化于配置）**：从系统 hosts 文件解析出的映射行：`line`、`ip`、`names[]`、`comment`、`enabled`；停用行以 `# [dns-pilot-disabled] ` 前缀标记。hosts 文件路径、权限、备份与操作规则见 §9.5。导出时只包含可编辑映射（`ip/names/comment/enabled`），不包含普通注释行或无法识别的行。
 - **Event**：`t`、`source`（`dns`/`proxy`）、`client`（exe 名或 `未知`）、`pid`、`domain`、`qtype`、`profileId`、`profileName`、`upstream`、`latencyMs`、`cached`、`ruleType`（`domain`/`app`/`none`）、`ruleMatch`、`status`（`ok`/`nxdomain`/`servfail`/`timeout`/`blocked`/`error`）。
 - **ActivityLog（文件，不进入配置）**：`logs\activity-YYYY-MM-DD.log`（exe 同目录；不可写时 `%APPDATA%\DNSPilot\logs\`），UTF-8 文本，一行一条：
   `[YYYY-MM-DD HH:MM:SS.mmm] [LEVEL] [类别] 描述`，`LEVEL` 为 `INFO`/`WARN`/`ERROR`；类别包括启动、退出、配置、规则、接管、浏览器、HOSTS、代理、DNS、摘要、系统。保留 **7 天**（今天 + 前 6 天），启动和跨日时自动删除更早文件。只记录主机名/进程名，不记录完整 URL 或凭据。
@@ -243,11 +243,19 @@ client → 解析问题(qname,qtype,qclass) → 命中规则得到 profile
   - 普通用户只读：页面显示「普通用户 · 只读」与「以管理员身份重启」按钮；通过界面或 API 修改被拒绝并提示需要管理员权限（HTTP 403），文件不变。
   - 写入前备份当前 hosts 内容到 `%APPDATA%\DNSPilot\hosts-backups\`（`hosts-YYYYMMDD-HHMMSS-mmm.bak`，保留最近 20 份；首次写入额外保存不轮换的 `hosts.original.bak`）；写入采用同目录临时文件 + 原子替换；备份失败时取消写入，原文件不变；文件为只读属性或写入失败时返回明确错误。
   - 「恢复上次备份」：用最近一次时间戳备份还原 hosts（还原前先把当前内容再备份一次），成功后刷新 DNS 缓存。
+  - **导出**：「导出…」/ Web 面板「导出」把当前所有可编辑映射（含启用/停用状态，不含普通注释行与无法识别的行）保存为 JSON 文件，默认文件名 `dnspilot-hosts-YYYYMMDD.json`。文件格式：
+    ```json
+    { "format": "dnspilot-hosts-export", "version": 1, "appVersion": "1.2.2",
+      "exportedAt": "YYYY-MM-DD HH:MM:SS",
+      "entries": [ { "ip": "10.0.0.5", "names": ["intranet.example.com"], "comment": "备注", "enabled": true } ] }
+    ```
+    只读用户也可导出；导出写入活动日志（类别 `HOSTS`）。
+  - **导入**：「导入…」/ Web 面板「导入」选择或拖入单个文件，支持上述 DNS Pilot HOSTS 导出 JSON，或普通 hosts 文本（`.txt`/`.hosts`，按行解析，支持停用标记）。采用**合并**语义：只新增当前文件中不存在的映射；重复/冲突/非法条目跳过并计数；保留导入条目的启用/停用状态；整批只备份一次、原子写入一次，成功后刷新 DNS 缓存；没有任何新增时不写文件、不产生备份。导入需要管理员权限（测试路径除外）；携带的 `rev` 与当前内容不一致时返回 409。导入窗口标题「导入 HOSTS 映射」，可拖入或选择文件，一次一个；失败时窗口保持打开。结果摘要：新增 N 条 / 跳过 M 条 / 无效 K 条。
   - 并发保护：读取返回内容版本 `rev`（文件内容哈希）；写操作可携带 `rev`，若文件已被外部修改则拒绝（HTTP 409）并提示刷新后重试，避免覆盖外部改动。
   - 每次成功添加/编辑/删除/启停/恢复写入活动日志（类别 `HOSTS`，包含 IP 与主机名，不记录额外敏感信息）并清空 DNS 缓存；权限不足、冲突、IO 失败写 `WARN`/`ERROR`。
-- 页面布局：顶部信息卡显示 hosts 路径、权限/只读状态、说明与统计（共 N 条映射 · 启用 X · 停用 Y · 另有无识别 Z 行原样保留）；操作栏包含「+ 添加映射」「恢复上次备份」「打开位置」「刷新」，非管理员额外显示「以管理员身份重启」；下方列表卡片依次显示启用开关、IP、主机名、备注、编辑、删除，停用行置灰，支持滚轮滚动与空状态提示（区分“无可编辑映射”和“无法读取”错误）；浅色/深色主题适配。
+- 页面布局：顶部信息卡显示 hosts 路径、权限/只读状态、说明与统计（共 N 条映射 · 启用 X · 停用 Y · 另有无识别 Z 行原样保留）；操作栏包含「+ 添加映射」「恢复上次备份」「导出…」「导入…」「打开位置」「刷新」，非管理员额外显示「以管理员身份重启」；下方列表卡片依次显示启用开关、IP、主机名、备注、编辑、删除，停用行置灰，支持滚轮滚动与空状态提示（区分“无可编辑映射”和“无法读取”错误）；浅色/深色主题适配。
 - 「打开位置」用资源管理器定位 hosts 文件（文件不存在时打开所在目录），不修改内容。
-- Web 面板新增「HOSTS 文件」标签页：显示路径、权限与条目表格（启停/编辑/删除）、添加表单、刷新与恢复上次备份；使用同一 API 与权限约束，操作结果给出成功/错误提示；非管理员只读并在操作时提示需要管理员权限。
+- Web 面板新增「HOSTS 文件」标签页：显示路径、权限与条目表格（启停/编辑/删除）、添加表单、刷新、导出、导入与恢复上次备份；使用同一 API 与权限约束，操作结果给出成功/错误提示；非管理员只读并在操作时提示需要管理员权限。
 - 界面/页面不缓存 hosts 状态作为业务状态：进入页面、点击「刷新」及每次修改后重新读取文件。
 
 ## 10. HTTP API（仅 127.0.0.1，变更请求需 `X-DNSPilot: 1`）
@@ -258,7 +266,8 @@ client → 解析问题(qname,qtype,qclass) → 命中规则得到 profile
 | GET | `/api/state` | 配置摘要、统计、最近事件、网卡/接管/权限状态、版本、浏览器安全 DNS 检测（`secureDns`） |
 | GET | `/api/test?domain=&profile=` | 走完整管线解析一次（不写缓存），返回答案/IP/延迟/上游 |
 | GET | `/api/hosts` | 读取 hosts 文件路径、权限/只读状态、`rev`、条目、无法识别行与备份信息 |
-| POST | `/api/hosts` | `{op:add\|update\|delete\|toggle\|restore, ...}` 修改 hosts 文件；无权限 403、版本冲突 409、非法输入 400、条目不存在 404 |
+| GET | `/api/hosts/export` | 导出 HOSTS 映射 JSON（`dnspilot-hosts-export`，含全部可编辑映射与启停状态） |
+| POST | `/api/hosts` | `{op:add\|update\|delete\|toggle\|restore\|import, ...}` 修改 hosts 文件；`import` 接受 `{content, rev?}`；无权限 403、版本冲突 409、非法输入 400、条目不存在 404 |
 | POST | `/api/rules/app` | `{op:add\|update\|delete\|toggle, rule}` |
 | POST | `/api/rules/domain` | 同上 |
 | POST | `/api/profiles` | `{op:add\|update\|delete, profile}`（`system` 不可删） |
@@ -270,7 +279,7 @@ client → 解析问题(qname,qtype,qclass) → 命中规则得到 profile
 
 响应统一 `{"ok":true|false,"error":"..."}`，UTF-8；`/api/state` 每秒轮询即可支撑实时可视化。
 
-`/api/hosts` 响应字段：`path`、`exists`、`readable`、`writable`、`admin`、`readonly`、`rev`、`entries[{line, ip, names[], comment, enabled}]`、`invalidLines[]`（1 起始行号）、`backups[]`、`lastBackup`。POST 请求体：`{op:"add", ip, names[]|hosts, comment, rev?}`、`{op:"update", line, ip, names[], comment, rev?}`、`{op:"delete", line, rev?}`、`{op:"toggle", line, rev?}`、`{op:"restore", rev?}`；成功返回 `ok:true` 与最新状态（同 GET 字段），失败返回 `ok:false,error` 与相应 HTTP 状态码（403/409/400/404/500）。
+`/api/hosts` 响应字段：`path`、`exists`、`readable`、`writable`、`admin`、`readonly`、`rev`、`entries[{line, ip, names[], comment, enabled}]`、`invalidLines[]`（1 起始行号）、`backups[]`、`lastBackup`。POST 请求体：`{op:"add", ip, names[]|hosts, comment, rev?}`、`{op:"update", line, ip, names[], comment, rev?}`、`{op:"delete", line, rev?}`、`{op:"toggle", line, rev?}`、`{op:"restore", rev?}`、`{op:"import", content, rev?}`；成功返回 `ok:true` 与最新状态（同 GET 字段），`import` 额外返回 `imported{added, skipped, invalid, disabled, details[]}`；失败返回 `ok:false,error` 与相应 HTTP 状态码（403/409/400/404/500）。`GET /api/hosts/export` 直接返回导出 JSON（无 `ok` 包装），Content-Type 为 `application/json`。
 
 ## 11. 安全
 
@@ -385,7 +394,11 @@ client → 解析问题(qname,qtype,qclass) → 命中规则得到 profile
     - 非法 IP、非法/空主机名、含换行备注、与其他条目重复的主机名被拒绝且文件不变（API 返回 400）。
     - 外部修改 hosts 文件后携带旧 `rev` 提交被拒绝（API 返回 409），刷新后基于新 `rev` 可继续操作。
     - 「恢复上次备份」将 hosts 还原为修改前内容；只读 hosts 文件或非管理员对真实系统路径的写操作被拒绝（提示/403），文件不变。
-    - 浅色/深色主题下 HOSTS 页、列表与按钮可读；活动日志页类别筛选包含「HOSTS」；Web 面板「HOSTS 文件」标签页可完成查看/添加/启停/删除/恢复备份。
+    - 「导出…」/ Web「导出」生成 `dnspilot-hosts-YYYYMMDD.json`，包含全部可编辑映射与启停状态，不含普通注释行/无法识别行；读取导出 JSON 后条目、IP、主机名、备注、启停状态一致。
+    - 「导入…」/ Web「导入」导入该导出 JSON：重复映射被跳过，新映射追加，停用条目以停用标记写入，结果摘要正确，生成备份并刷新 DNS 缓存。
+    - 导入普通 hosts 文本（如 `10.46.0.2 tccc-adminlt.eyar.com`）：与现有条目重复的跳过，新条目追加；无法识别行与非法条目计入“无效”，不写入；全部重复时不修改文件、不新增备份。
+    - 导入携带旧 `rev` 返回 409；非管理员对真实路径导入被拒绝；导入窗口支持拖入和选择文件，错误时保持打开。
+    - 浅色/深色主题下 HOSTS 页、列表与按钮可读；活动日志页类别筛选包含「HOSTS」；Web 面板「HOSTS 文件」标签页可完成查看/添加/启停/删除/恢复备份/导出/导入。
 
 ## 13. 已知限制
 
@@ -398,4 +411,4 @@ client → 解析问题(qname,qtype,qclass) → 命中规则得到 profile
 - 活动日志包含域名与进程名，仅保存在本机；固定保留 7 天，不提供自定义天数；日志页只读，清理按日期自动进行。
 - 诊断包导出到桌面，包含域名/进程名/网卡 DNS 等信息，不包含完整配置文件；分享前请确认接收方可信。
 - 重启后的接管修复需要管理员权限；普通权限只显示「接管异常」并提示提权，不修改系统 DNS。
-- HOSTS 修改需要管理员权限（测试覆盖路径除外）；普通权限只读。hosts 条目优先于 Windows DNS 解析，会覆盖本程序的域名/应用规则，两者互不改写。hosts 不支持通配符；手工用普通 `#` 注释的映射不会被识别为可启停条目（原样保留）；不支持 UTF-16 编码的 hosts 文件。
+- HOSTS 修改需要管理员权限（测试覆盖路径除外）；普通权限只读。hosts 条目优先于 Windows DNS 解析，会覆盖本程序的域名/应用规则，两者互不改写。hosts 不支持通配符；手工用普通 `#` 注释的映射不会被识别为可启停条目（原样保留）；不支持 UTF-16 编码的 hosts 文件。HOSTS 导出只包含可编辑映射，不包含普通注释/无法识别行；导入为合并操作，不删除现有映射。

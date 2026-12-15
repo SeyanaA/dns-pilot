@@ -25,4 +25,4 @@ if not exist dist mkdir dist
 if errorlevel 1 exit /b 1
 
 echo.
-echo Installer: %CD%\dist\DNS-Pilot-Setup-1.2.1.exe
+echo Installer: %CD%\dist\DNS-Pilot-Setup-1.2.2.exe

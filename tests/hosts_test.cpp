@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../src/hosts.h"
+#include "../src/json.h"
 #include "../src/util.h"
 
 namespace {
@@ -380,6 +381,119 @@ int main() {
     hosts::Info nb = hosts::inspect();
     hosts::Result nbRestore = hosts::restoreLast(nb.rev);
     check(!nbRestore.ok && nbRestore.status == 404, "restore without backups returns 404");
+
+    // ---------- 13. 导出 JSON ----------
+    std::wstring hosts5W = tmpDir + L"\\hosts5";
+    std::wstring backups5W = tmpDir + L"\\backups5";
+    setEnv(L"DNSPILOT_HOSTS_PATH", hosts5W);
+    setEnv(L"DNSPILOT_HOSTS_BACKUP_DIR", backups5W);
+    std::string hosts5 = util::u8(hosts5W);
+    std::string exportSrc = "# c\r\n"
+                            "10.0.0.1 exp1.example.com exp2.example.com # note\r\n"
+                            "# [dns-pilot-disabled] 10.0.0.2 exp3.example.com\r\n"
+                            "bad-line\r\n";
+    writeFile(hosts5, exportSrc);
+    hosts::ExportResult er = hosts::exportBundle("test-ver");
+    check(er.ok && er.count == 2, "exportBundle ok/count", er.error);
+    check(contains(er.text, "\"format\": \"dnspilot-hosts-export\"") &&
+              contains(er.text, "\"appVersion\": \"test-ver\""),
+          "export JSON header fields");
+    check(!contains(er.text, "bad-line") && !contains(er.text, "# c"), "export excludes comments/invalid lines");
+    js::Value ej;
+    std::string ejerr;
+    check(js::Value::parse(er.text, ej, ejerr), "export JSON parses", ejerr);
+    const js::Value *earr = ej.get("entries");
+    check(earr && earr->isArr() && earr->arr.size() == 2, "export entries array size 2");
+    if (earr && earr->arr.size() == 2) {
+        const auto &e0 = earr->arr[0];
+        check(e0.s("ip") == "10.0.0.1" && e0.bv("enabled", false), "export entry enabled/ip");
+        const js::Value *en = e0.get("names");
+        check(en && en->isArr() && en->arr.size() == 2 && en->arr[0].str == "exp1.example.com",
+              "export entry names");
+        check(e0.s("comment") == "note", "export entry comment");
+        check(earr->arr[1].bv("enabled", true) == false, "export preserves disabled state");
+    }
+
+    // ---------- 14. 导入 JSON：合并、去重、停用与无效 ----------
+    std::wstring hosts6W = tmpDir + L"\\hosts6";
+    std::wstring backups6W = tmpDir + L"\\backups6";
+    setEnv(L"DNSPILOT_HOSTS_PATH", hosts6W);
+    setEnv(L"DNSPILOT_HOSTS_BACKUP_DIR", backups6W);
+    std::string hosts6 = util::u8(hosts6W);
+    std::string base6 = "\xEF\xBB\xBF# base\r\n10.0.0.9 existing.example.com\r\n";
+    writeFile(hosts6, base6);
+    hosts::Info imp0 = hosts::inspect();
+    std::string importJson =
+        "{\"format\":\"dnspilot-hosts-export\",\"version\":1,\"appVersion\":\"test\","
+        "\"entries\":["
+        "{\"ip\":\"10.0.0.10\",\"names\":[\"new1.example.com\",\"new2.example.com\"],\"comment\":\"from json\",\"enabled\":true},"
+        "{\"ip\":\"10.0.0.11\",\"names\":\"off.example.com\",\"comment\":\"off note\",\"enabled\":false},"
+        "{\"ip\":\"10.0.0.12\",\"names\":[\"existing.example.com\"],\"enabled\":true},"
+        "{\"ip\":\"bad-ip\",\"names\":[\"bad.example.com\"],\"enabled\":true},"
+        "{\"ip\":\"10.0.0.13\",\"names\":[\"new1.example.com\"],\"enabled\":true}]}";
+    hosts::Result ij = hosts::importText(importJson, imp0.rev);
+    check(ij.ok, "import JSON ok", ij.error);
+    check(ij.importStats.added == 2 && ij.importStats.skipped == 2 && ij.importStats.invalid == 1 &&
+              ij.importStats.disabled == 1,
+          "import JSON stats",
+          "a=" + std::to_string(ij.importStats.added) + " s=" + std::to_string(ij.importStats.skipped) +
+              " i=" + std::to_string(ij.importStats.invalid) + " d=" + std::to_string(ij.importStats.disabled));
+    check(ij.importStats.details.size() >= 2, "import details recorded");
+    std::string afterImport;
+    readFile(hosts6, afterImport);
+    std::string base6Body = base6.substr(3);  // BOM 后
+    check(afterImport.rfind("\xEF\xBB\xBF" + base6Body, 0) == 0, "import preserves BOM + original bytes");
+    check(contains(afterImport, "10.0.0.10\tnew1.example.com new2.example.com  # from json\r\n"),
+          "import appends enabled entry");
+    check(contains(afterImport, "# [dns-pilot-disabled] 10.0.0.11\toff.example.com  # off note\r\n"),
+          "import preserves disabled state");
+    check(!contains(afterImport, "10.0.0.12"), "duplicate existing skipped");
+    check(!contains(afterImport, "10.0.0.13"), "duplicate within import skipped");
+    check(ij.info.entries.size() == 3, "import final entries 3");
+    check(ij.info.backups.size() == 1, "import created one backup");
+
+    // ---------- 15. 导入普通 hosts 文本 ----------
+    std::string rawImport = "# comment\n"
+                            "10.0.0.20 raw1.example.com\n"
+                            "10.0.0.21 raw2.example.com # raw note\n"
+                            "10.0.0.20 raw1.example.com\n"
+                            "bad line here\n";
+    hosts::Info beforeRaw = ij.info;
+    hosts::Result ir = hosts::importText(rawImport, ij.info.rev);
+    check(ir.ok, "import raw hosts ok", ir.error);
+    check(ir.importStats.added == 2 && ir.importStats.skipped == 1 && ir.importStats.invalid == 1,
+          "import raw stats",
+          "a=" + std::to_string(ir.importStats.added) + " s=" + std::to_string(ir.importStats.skipped) +
+              " i=" + std::to_string(ir.importStats.invalid));
+    std::string afterRaw;
+    readFile(hosts6, afterRaw);
+    check(contains(afterRaw, "10.0.0.20\traw1.example.com\r\n") &&
+              contains(afterRaw, "10.0.0.21\traw2.example.com  # raw note\r\n"),
+          "raw import appends canonical entries");
+    check(ir.info.backups.size() == beforeRaw.backups.size() + 1, "raw import one backup");
+
+    // ---------- 16. 全部重复：成功但不写文件、不新增备份 ----------
+    std::string beforeDup = afterRaw;
+    size_t backupsBeforeDup = ir.info.backups.size();
+    hosts::Result dupImport = hosts::importText("10.0.0.20 raw1.example.com\n", ir.info.rev);
+    check(dupImport.ok && dupImport.importStats.added == 0 && dupImport.importStats.skipped == 1,
+          "duplicate-only import succeeds with 0 added");
+    std::string afterDup;
+    readFile(hosts6, afterDup);
+    check(afterDup == beforeDup, "duplicate-only import does not write file");
+    check(dupImport.info.backups.size() == backupsBeforeDup, "duplicate-only import creates no backup");
+
+    // ---------- 17. 导入错误与 rev 冲突 ----------
+    std::string beforeErr = afterDup;
+    hosts::Result conflictImport = hosts::importText("10.0.0.30 new.example.com\n", imp0.rev);
+    check(!conflictImport.ok && conflictImport.status == 409, "import stale rev 409");
+    hosts::Result wrongJson = hosts::importText("{\"format\":\"dnspilot-export\",\"profiles\":[]}", ir.info.rev);
+    check(!wrongJson.ok && wrongJson.status == 400, "import wrong JSON format 400");
+    hosts::Result emptyImport = hosts::importText("# only comments\n\n", ir.info.rev);
+    check(!emptyImport.ok && emptyImport.status == 400, "import empty/comment-only 400");
+    std::string afterErr;
+    readFile(hosts6, afterErr);
+    check(afterErr == beforeErr, "failed imports leave file unchanged");
 
     // ---------- 清理 ----------
     clearEnv(L"DNSPILOT_HOSTS_PATH");

@@ -16,7 +16,7 @@
 #include "systemdns.h"
 #include "util.h"
 
-static const char *kVersion = "1.2.1";
+static const char *kVersion = "1.2.2";
 
 struct Options {
     std::string configPath;

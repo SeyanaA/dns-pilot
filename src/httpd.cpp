@@ -131,6 +131,18 @@ static js::Value hostsJson(const hosts::Info &info) {
     return v;
 }
 
+static js::Value importStatsJson(const hosts::ImportStats &st) {
+    auto v = js::Value::objV();
+    v["added"] = js::Value::numV(st.added);
+    v["skipped"] = js::Value::numV(st.skipped);
+    v["invalid"] = js::Value::numV(st.invalid);
+    v["disabled"] = js::Value::numV(st.disabled);
+    js::Value details = js::Value::arrV();
+    for (auto &d : st.details) details.arr.push_back(js::Value::strV(d));
+    v["details"] = details;
+    return v;
+}
+
 static std::string jsonStringList(const js::Value *v) {
     if (!v) return "";
     if (v->isStr()) return v->str;
@@ -781,6 +793,18 @@ std::string Httpd::route(const std::string &method, const std::string &path,
         return okJson().dump();
     }
 
+    if (method == "GET" && path == "/api/hosts/export") {
+        hosts::ExportResult er = hosts::exportBundle(version_);
+        if (!er.ok) {
+            activity::warn("HOSTS", "Web 面板导出失败：" + er.error);
+            status = 400;
+            return errJson(er.error).dump();
+        }
+        activity::info("HOSTS", "Web 面板导出映射 数量=" + std::to_string(er.count));
+        status = 200;
+        return er.text;
+    }
+
     if (method == "GET" && path == "/api/hosts") {
         status = 200;
         return hostsJson(hosts::inspect()).dump();
@@ -809,16 +833,22 @@ std::string Httpd::route(const std::string &method, const std::string &path,
             r = hosts::toggle((int)b.n("line", -1), rev);
         } else if (op == "restore") {
             r = hosts::restoreLast(rev);
+        } else if (op == "import") {
+            r = hosts::importText(b.s("content"), rev);
         } else {
             status = 400;
             return errJson("未知操作").dump();
         }
         if (!r.ok) {
             status = r.status;
-            return errJson(r.error).dump();
+            auto v = errJson(r.error);
+            if (op == "import") v["imported"] = importStatsJson(r.importStats);
+            return v.dump();
         }
         status = 200;
-        return hostsJson(r.info).dump();
+        auto out = hostsJson(r.info);
+        if (op == "import") out["imported"] = importStatsJson(r.importStats);
+        return out.dump();
     }
 
     status = 404;
