@@ -15,6 +15,8 @@
 
 ![总览（浅色）](docs/screenshots/native-overview-light.png)
 
+> 版本变动：见 [CHANGELOG.md](CHANGELOG.md)。当前 1.2.2 包含 1.2.0、1.2.1 两个未单独发布的迭代。
+
 ## 快速开始
 
 ```bat
