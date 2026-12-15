@@ -2,3 +2,6 @@
 
 // 程序图标（资源 ID 1）：Explorer、任务栏、窗口与快捷方式共用
 1 ICON "../assets/dnspilot.ico"
+
+// 应用清单：声明系统 DPI 感知（字体/布局按真实缩放渲染，避免系统位图拉伸）
+1 24 "app.manifest"

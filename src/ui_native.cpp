@@ -20,6 +20,7 @@
 #include "autostart.h"
 #include "browsers.h"
 #include "activity.h"
+#include "hosts.h"
 #include "zip.h"
 #include "process_picker.h"
 #include "systemdns.h"
@@ -94,9 +95,11 @@ Color kLogoText(255, 255, 255, 255);
 bool gLightTheme = false;
 
 const wchar_t *kNavNames[] = {L"总览", L"应用规则", L"域名规则", L"DNS 服务器",
-                              L"浏览器绑定", L"系统接管", L"绑定查询", L"设置", L"活动日志"};
+                              L"浏览器绑定", L"系统接管", L"绑定查询", L"设置", L"活动日志",
+                              L"HOSTS 文件"};
 const wchar_t *kPageTitles[] = {L"总览", L"应用规则", L"域名规则", L"DNS 服务器",
-                                L"浏览器绑定", L"系统接管", L"绑定查询", L"设置", L"活动日志"};
+                                L"浏览器绑定", L"系统接管", L"绑定查询", L"设置", L"活动日志",
+                                L"HOSTS 文件"};
 const wchar_t *kPageSubs[] = {
     L"实时解析流、规则命中与缓存效果",
     L"让指定进程单独使用某个 DNS，可直接从运行中的进程选择",
@@ -107,12 +110,13 @@ const wchar_t *kPageSubs[] = {
     L"查看某个程序或域名当前生效的 DNS 绑定",
     L"缓存、代理、端口与退出行为",
     L"最近 7 天的启动、改动、代理连接与 DNS 异常",
+    L"修改 Windows hosts 文件中的域名 → IP 映射（优先于 DNS 解析）",
 };
 
 const int kSidebarW = 216;
 const int kHeaderH = 72;
 const int kTitleH = 52;
-const int kPageCount = 9;
+const int kPageCount = 10;
 
 enum {
     A_NONE = 0,
@@ -148,6 +152,13 @@ enum {
     A_LOG_FILTER,
     A_LOG_LEVEL,
     A_LOG_EXPORT,
+    A_HOSTS_ADD,
+    A_HOSTS_EDIT,
+    A_HOSTS_DEL,
+    A_HOSTS_TOGGLE,
+    A_HOSTS_REFRESH,
+    A_HOSTS_RESTORE_BACKUP,
+    A_HOSTS_OPEN_DIR,
 };
 
 enum { ID_TIMER = 1, ID_CHART = 100 };
@@ -176,6 +187,15 @@ struct UIState {
     Config cfg;
     std::vector<BrowserProfileInfo> browsers;
     std::vector<BrowserProfileInfo> secureDns;  // 运行中且开启安全 DNS 的浏览器配置
+    hosts::Info hostsInfo;                       // HOSTS 文件页：进入页面/刷新/操作后重新读取
+    // 设置页滚动（像素）与右侧自绘滚动条
+    int settingsScroll = 0;
+    int settingsMaxScroll = 0;
+    RECT scrollTrack{};
+    RECT scrollThumb{};
+    bool scrollDrag = false;
+    bool scrollHover = false;
+    int scrollDragOffset = 0;
     // 活动日志页（只读）
     int logFilter = 0;  // 类别：0 全部 1 代理 2 DNS 3 异常
     int logLevel = 0;   // 级别：0 全部 1 INFO 2 WARN 3 ERROR
@@ -222,6 +242,37 @@ struct UIState {
 UIState uiState;
 
 int S(int v) { return MulDiv(v, uiState.dpi, 96); }
+
+// 设置页从 content.top 到最底部按钮下沿的内容高度（96 DPI 基准）
+int settingsContentHeight() {
+    return S(48) + S(444) + S(14) + S(116) + S(48) + S(8);
+}
+
+int settingsViewportHeight(HWND hwnd) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int top = S(kTitleH) + S(kHeaderH) + S(6);
+    int bottom = rc.bottom - S(14);
+    return std::max(1, bottom - top);
+}
+
+// 内容高度只由 DPI 决定；窗口高度变化时重算最大滚动量并夹紧当前位置。
+void updateSettingsScrollState(HWND hwnd) {
+    if (uiState.page != 7) {
+        uiState.settingsMaxScroll = 0;
+        return;
+    }
+    int maxScroll = std::max(0, settingsContentHeight() - settingsViewportHeight(hwnd));
+    uiState.settingsMaxScroll = maxScroll;
+    if (uiState.settingsScroll > maxScroll) uiState.settingsScroll = maxScroll;
+}
+
+void scrollSettingsTo(int pos) {
+    pos = std::max(0, std::min(uiState.settingsMaxScroll, pos));
+    if (pos == uiState.settingsScroll) return;
+    uiState.settingsScroll = pos;
+    if (uiState.hwnd) InvalidateRect(uiState.hwnd, nullptr, FALSE);
+}
 
 // ---------------------------------------------------------------- 主题切换
 
@@ -378,6 +429,7 @@ void applyTheme(bool light) {
     setAppThemeMode(light);
     if (uiState.hwnd) {
         applyDwmTheme(uiState.hwnd);
+        updateSettingsScrollState(uiState.hwnd);
         InvalidateRect(uiState.hwnd, nullptr, FALSE);
     }
     if (uiState.chart) InvalidateRect(uiState.chart, nullptr, FALSE);
@@ -451,6 +503,15 @@ std::wstring joinServers(const std::vector<std::string> &servers) {
     for (size_t i = 0; i < servers.size(); i++) {
         if (i) out += L", ";
         out += util::w(servers[i]);
+    }
+    return out;
+}
+
+std::wstring joinHostNames(const std::vector<std::string> &names) {
+    std::wstring out;
+    for (size_t i = 0; i < names.size(); i++) {
+        if (i) out += L' ';
+        out += util::w(names[i]);
     }
     return out;
 }
@@ -1144,6 +1205,8 @@ void refreshBrowsers() {
     uiState.secureDns = browsers::secureDnsRunning();
 }
 
+void refreshHosts() { uiState.hostsInfo = hosts::inspect(); }
+
 bool logLineMatches(const std::string &line, int filter, int level) {
     switch (filter) {
         case 1:
@@ -1153,6 +1216,9 @@ bool logLineMatches(const std::string &line, int filter, int level) {
             if (line.find("[DNS]") == std::string::npos) return false;
             break;
         case 3:
+            if (line.find("[HOSTS]") == std::string::npos) return false;
+            break;
+        case 4:
             if (line.find("[WARN]") == std::string::npos &&
                 line.find("[ERROR]") == std::string::npos)
                 return false;
@@ -1652,6 +1718,86 @@ void openBrowserDialog(int index) {
                               (off ? std::string() : " DoH=" + url));
     toast(off ? L"已恢复浏览器默认 DNS" : L"浏览器安全 DNS 已写入配置");
     refreshBrowsers();
+    InvalidateRect(uiState.hwnd, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------- HOSTS 文件模块
+
+bool hostsWritableOrPrompt() {
+    if (uiState.hostsInfo.path.empty()) refreshHosts();
+    const hosts::Info &h = uiState.hostsInfo;
+    if (!h.readable) {
+        msgErr(uiState.hwnd, util::w(h.error.empty() ? "hosts 文件无法读取" : h.error));
+        return false;
+    }
+    if (!h.writable) {
+        if (h.readonly) {
+            msgErr(uiState.hwnd, L"hosts 文件为只读属性，请先取消只读属性后再修改。");
+        } else if (!h.admin) {
+            activity::warn("HOSTS", "修改被拒绝：非管理员");
+            msgErr(uiState.hwnd,
+                   L"修改 hosts 文件需要管理员权限。\n请点击“以管理员身份重启”，在 UAC 确认后重试。");
+        } else {
+            msgErr(uiState.hwnd, L"当前无法写入 hosts 文件。");
+        }
+        return false;
+    }
+    return true;
+}
+
+void showHostsError(const hosts::Result &r) {
+    if (!r.info.path.empty()) uiState.hostsInfo = r.info;
+    msgErr(uiState.hwnd, util::w(r.error.empty() ? "操作失败" : r.error));
+    InvalidateRect(uiState.hwnd, nullptr, FALSE);
+}
+
+void openHostsDialog(int index) {
+    if (!hostsWritableOrPrompt()) return;
+    bool editing = index >= 0 && index < (int)uiState.hostsInfo.entries.size();
+    hosts::Entry cur;
+    if (editing) cur = uiState.hostsInfo.entries[index];
+    std::string rev = uiState.hostsInfo.rev;
+
+    std::vector<FormItem> items;
+    FormItem f1;
+    f1.type = FT_TEXT;
+    f1.label = L"IP 地址（IPv4 或 IPv6，例如 10.0.0.5、192.168.1.10、::1）";
+    f1.value = util::w(cur.ip);
+    FormItem f2;
+    f2.type = FT_TEXT;
+    f2.label = L"主机名（多个用空格或逗号分隔，匹配主机名本身，不支持通配符）";
+    f2.value = joinHostNames(cur.names);
+    FormItem f3;
+    f3.type = FT_TEXT;
+    f3.label = L"备注（可选，保存在行尾 # 注释中）";
+    f3.value = util::w(cur.comment);
+    items = {f1, f2, f3};
+    std::vector<FormItem> out;
+    bool ok = ShowForm(
+        uiState.hwnd, editing ? L"编辑 HOSTS 映射" : L"添加 HOSTS 映射", items, nullptr, nullptr,
+        [](std::vector<FormItem> &v, std::wstring &err) {
+            std::string ipOut, commentOut, e;
+            std::vector<std::string> namesOut;
+            if (!hosts::normalizeEntry(narrow(trimW(v[0].value)), narrow(trimW(v[1].value)),
+                                       narrow(v[2].value), ipOut, namesOut, commentOut, e)) {
+                err = util::w(e);
+                return false;
+            }
+            return true;
+        },
+        out);
+    if (!ok) return;
+    std::string ip = narrow(trimW(out[0].value));
+    std::string names = narrow(trimW(out[1].value));
+    std::string comment = narrow(out[2].value);
+    hosts::Result r = editing ? hosts::update(cur.line, ip, names, comment, rev)
+                              : hosts::add(ip, names, comment, rev);
+    if (!r.ok) {
+        showHostsError(r);
+        return;
+    }
+    uiState.hostsInfo = r.info;
+    toast(editing ? L"已更新 hosts 映射并刷新 DNS 缓存" : L"已添加 hosts 映射并刷新 DNS 缓存");
     InvalidateRect(uiState.hwnd, nullptr, FALSE);
 }
 
@@ -3599,8 +3745,17 @@ void paintLookup(Graphics &g, const RECT &content) {
 }
 
 void paintSettings(Graphics &g, const RECT &content) {
-    int y = content.top;
-    RECT editBtn{content.right - S(126), y - S(2), content.right, y + S(34)};
+    int y = content.top - uiState.settingsScroll;
+    g.SetClip(RectF((REAL)content.left, (REAL)content.top,
+                    (REAL)std::max(0, (int)(content.right - content.left)),
+                    (REAL)std::max(0, (int)(content.bottom - content.top))));
+    // 只把可视范围内的部分加入命中区，避免滚动后被裁掉的按钮仍可点击
+    auto addVisible = [&](const RECT &r, int kind) {
+        RECT vis{std::max(r.left, content.left), std::max(r.top, content.top),
+                 std::min(r.right, content.right), std::min(r.bottom, content.bottom)};
+        if (vis.right > vis.left && vis.bottom > vis.top) addAct(vis, kind);
+    };
+    RECT editBtn{content.right - S(126), y, content.right, y + S(34)};
     roundRect(g, RectF((REAL)editBtn.left, (REAL)editBtn.top, (REAL)(editBtn.right - editBtn.left),
                        (REAL)(editBtn.bottom - editBtn.top)),
               (REAL)S(8), kBtnPrimary, kBtnPrimaryBorder);
@@ -3608,7 +3763,7 @@ void paintSettings(Graphics &g, const RECT &content) {
         RectF((REAL)editBtn.left, (REAL)editBtn.top, (REAL)(editBtn.right - editBtn.left),
               (REAL)(editBtn.bottom - editBtn.top)),
         StringAlignmentCenter);
-    addAct(editBtn, A_SETTINGS);
+    addVisible(editBtn, A_SETTINGS);
 
     RECT card{content.left, y + S(48), content.right, y + S(48) + S(444)};
     roundRect(g, RectF((REAL)card.left, (REAL)card.top, (REAL)(card.right - card.left),
@@ -3682,11 +3837,42 @@ void paintSettings(Graphics &g, const RECT &content) {
                   (REAL)(b.first.bottom - b.first.top)),
             StringAlignmentCenter);
     }
-    addAct(expBtn, A_EXPORT_CONFIG);
-    addAct(oneBtn, A_EXPORT_PROFILE);
-    addAct(impBtn, A_IMPORT_CONFIG);
-    addAct(clear, A_CLEAR);
-    addAct(quit, A_QUIT);
+    addVisible(expBtn, A_EXPORT_CONFIG);
+    addVisible(oneBtn, A_EXPORT_PROFILE);
+    addVisible(impBtn, A_IMPORT_CONFIG);
+    addVisible(clear, A_CLEAR);
+    addVisible(quit, A_QUIT);
+    g.ResetClip();
+
+    // 右侧自绘滚动条：不依赖原生滚动条，浅色/深色主题颜色一致
+    int viewH = std::max(1, (int)(content.bottom - content.top));
+    int maxScroll = std::max(0, settingsContentHeight() - viewH);
+    uiState.settingsMaxScroll = maxScroll;
+    if (maxScroll > 0) {
+        int trackW = S(12);
+        int x = content.right + S(7);
+        RECT track{x, content.top, x + trackW, content.bottom};
+        int trackH = (int)(track.bottom - track.top);
+        int thumbH = std::max(S(36), (int)((int64_t)viewH * viewH / settingsContentHeight()));
+        thumbH = std::min(thumbH, trackH);
+        int travel = std::max(1, trackH - thumbH);
+        int top = track.top + (int)((int64_t)uiState.settingsScroll * travel / maxScroll);
+        RECT thumb{track.left, top, track.right, top + thumbH};
+        uiState.scrollTrack = track;
+        uiState.scrollThumb = thumb;
+        roundRect(g, RectF((REAL)track.left, (REAL)track.top, (REAL)(track.right - track.left),
+                           (REAL)(track.bottom - track.top)),
+                  (REAL)S(6), kLineSoft, kLine);
+        Color thumbColor = (uiState.scrollDrag || uiState.scrollHover)
+                               ? kCyan
+                               : Color(215, kMuted.GetR(), kMuted.GetG(), kMuted.GetB());
+        roundRect(g, RectF((REAL)thumb.left, (REAL)thumb.top, (REAL)(thumb.right - thumb.left),
+                           (REAL)(thumb.bottom - thumb.top)),
+                  (REAL)S(6), thumbColor, Color(0, 0, 0, 0));
+    } else {
+        uiState.scrollTrack = {};
+        uiState.scrollThumb = {};
+    }
 }
 
 void paintActivity(Graphics &g, const RECT &content) {
@@ -3719,10 +3905,10 @@ void paintActivity(Graphics &g, const RECT &content) {
     smallBtn(RECT{head.right - S(168), head.top + S(14), head.right - S(18), head.top + S(44)},
              L"打开日志目录", A_LOG_OPEN_DIR, false);
 
-    const wchar_t *filters[] = {L"全部", L"代理", L"DNS", L"异常"};
+    const wchar_t *filters[] = {L"全部", L"代理", L"DNS", L"HOSTS", L"异常"};
     int fx = head.left + S(18);
     int fy = head.top + S(62);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         RECT fr{fx, fy, fx + S(68), fy + S(26)};
         bool active = uiState.logFilter == i;
         roundRect(g, RectF((REAL)fr.left, (REAL)fr.top, (REAL)(fr.right - fr.left),
@@ -3804,6 +3990,178 @@ void paintActivity(Graphics &g, const RECT &content) {
     }
 }
 
+void paintHosts(Graphics &g, const RECT &content) {
+    const hosts::Info &H = uiState.hostsInfo;
+    int y = content.top;
+    int infoW = (int)(content.right - content.left);
+    RECT info{content.left, y, content.right, y + S(88)};
+    roundRect(g, RectF((REAL)info.left, (REAL)info.top, (REAL)(info.right - info.left),
+                       (REAL)(info.bottom - info.top)),
+              (REAL)S(10), kInfoBg, kInfoBorder);
+
+    int bw = S(112);
+    RECT stBadge{info.right - S(16) - bw, info.top + S(10), info.right - S(16), info.top + S(30)};
+    std::wstring stText;
+    Color stFg, stBg;
+    if (!H.readable) {
+        stText = L"读取异常";
+        stFg = kRed;
+        stBg = kBadgeBadBg;
+    } else if (H.writable) {
+        stText = H.admin ? L"管理员 · 可写" : L"测试路径 · 可写";
+        stFg = kGreen;
+        stBg = kBadgeGoodBg;
+    } else if (H.readonly) {
+        stText = L"只读属性";
+        stFg = kRed;
+        stBg = kBadgeBadBg;
+    } else {
+        stText = L"普通用户 · 只读";
+        stFg = kAmber;
+        stBg = kBadgeWarnBg;
+    }
+    badge(g, stBadge, stText, stFg, stBg);
+    str(g, L"HOSTS 文件 · " + util::w(H.path), uiState.fMono, kText,
+        RectF((REAL)(info.left + S(16)), (REAL)(info.top + S(8)),
+              (REAL)(infoW - S(32) - bw - S(10)), (REAL)S(24)));
+    str(g, L"hosts 条目优先于 DNS 解析（Windows 先查 hosts，再查 DNS 规则）；保存后自动刷新系统 DNS 缓存。修改需要管理员权限。",
+        uiState.fSmall, kMuted,
+        RectF((REAL)(info.left + S(16)), (REAL)(info.top + S(34)),
+              (REAL)(infoW - S(32)), (REAL)S(18)));
+    std::wstring stats;
+    if (!H.readable) {
+        stats = H.error.empty() ? L"无法读取 hosts 文件" : util::w(H.error);
+    } else {
+        int en = 0, dis = 0;
+        for (auto &e : H.entries) {
+            if (e.enabled) en++;
+            else dis++;
+        }
+        stats = L"共 " + std::to_wstring(H.entries.size()) + L" 条映射 · 启用 " +
+                std::to_wstring(en) + L" · 停用 " + std::to_wstring(dis);
+        if (!H.exists) stats += L" · 文件不存在（保存时创建）";
+        if (!H.invalidLines.empty())
+            stats += L" · 另有 " + std::to_wstring(H.invalidLines.size()) + L" 行无法识别（原样保留）";
+        if (!H.backups.empty()) stats += L" · 备份 " + std::to_wstring(H.backups.size()) + L" 份";
+    }
+    str(g, stats, uiState.fTiny, H.readable ? kDim : kRed,
+        RectF((REAL)(info.left + S(16)), (REAL)(info.top + S(58)),
+              (REAL)(infoW - S(32)), (REAL)S(18)));
+
+    int by = info.bottom + S(10);
+    int bh = S(34);
+    int bx = content.left;
+    auto btn = [&](const wchar_t *text, int kind, bool primary, bool disabled, int w) {
+        RECT r{bx, by, bx + S(w), by + bh};
+        roundRect(g, RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)),
+                  (REAL)S(8), primary && !disabled ? kBtnPrimary : kBtnBg,
+                  primary && !disabled ? kBtnPrimaryBorder : kLine2);
+        str(g, text, uiState.fSmall, disabled ? kDim : (primary ? kCyan : kText),
+            RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)),
+            StringAlignmentCenter);
+        if (!disabled) addAct(r, kind);
+        bx += S(w) + S(8);
+    };
+    btn(L"+  添加映射", A_HOSTS_ADD, true, false, 118);
+    btn(L"恢复上次备份", A_HOSTS_RESTORE_BACKUP, false, H.lastBackup.empty(), 108);
+    btn(L"打开位置", A_HOSTS_OPEN_DIR, false, false, 88);
+    if (!H.admin) btn(L"以管理员身份重启", A_ELEVATE, true, false, 140);
+
+    RECT ref{content.right - S(76), by, content.right, by + bh};
+    roundRect(g, RectF((REAL)ref.left, (REAL)ref.top, (REAL)(ref.right - ref.left),
+                       (REAL)(ref.bottom - ref.top)),
+              (REAL)S(8), kBtnBg, kLine2);
+    str(g, L"刷新", uiState.fSmall, kText,
+        RectF((REAL)ref.left, (REAL)ref.top, (REAL)(ref.right - ref.left), (REAL)(ref.bottom - ref.top)),
+        StringAlignmentCenter);
+    addAct(ref, A_HOSTS_REFRESH);
+
+    RECT card{content.left, by + bh + S(10), content.right, content.bottom - S(4)};
+    roundRect(g, RectF((REAL)card.left, (REAL)card.top, (REAL)(card.right - card.left),
+                       (REAL)(card.bottom - card.top)),
+              (REAL)S(12), kCard, kLine);
+
+    int cw = (int)(card.right - card.left);
+    int commentX = (int)(card.right - S(280));
+    int namesW = std::max(S(80), cw - S(214) - S(292));
+    str(g, L"启用", uiState.fTiny, kDim,
+        RectF((REAL)(card.left + S(16)), (REAL)(card.top + S(8)), (REAL)S(44), (REAL)S(16)));
+    str(g, L"IP 地址", uiState.fTiny, kDim,
+        RectF((REAL)(card.left + S(68)), (REAL)(card.top + S(8)), (REAL)S(140), (REAL)S(16)));
+    str(g, L"主机名", uiState.fTiny, kDim,
+        RectF((REAL)(card.left + S(214)), (REAL)(card.top + S(8)), (REAL)namesW, (REAL)S(16)));
+    str(g, L"备注", uiState.fTiny, kDim,
+        RectF((REAL)commentX, (REAL)(card.top + S(8)), (REAL)S(150), (REAL)S(16)));
+    Pen sep(kLineSoft);
+    g.DrawLine(&sep, (INT)(card.left + S(1)), (INT)(card.top + S(28)), (INT)(card.right - S(1)),
+               (INT)(card.top + S(28)));
+
+    int listTop = (int)(card.top + S(34));
+    int rowH = S(52);
+    int total = (int)H.entries.size();
+    int visible = std::max(0, (int)((card.bottom - S(8) - listTop) / rowH));
+    int maxScroll = std::max(0, total - visible);
+    uiState.maxScroll[uiState.page] = maxScroll;
+    if (uiState.scroll[uiState.page] > maxScroll) uiState.scroll[uiState.page] = maxScroll;
+    if (uiState.scroll[uiState.page] < 0) uiState.scroll[uiState.page] = 0;
+    int start = uiState.scroll[uiState.page];
+
+    for (int i = 0; i < visible && start + i < total; i++) {
+        int idx = start + i;
+        const hosts::Entry &e = H.entries[idx];
+        int ry = listTop + i * rowH;
+        if (i % 2) {
+            SolidBrush sb(kStripe);
+            g.FillRectangle(&sb, (INT)(card.left + S(1)), ry, (INT)(card.right - card.left - S(2)), rowH);
+        }
+        RECT tg{card.left + S(16), ry + S(15), card.left + S(54), ry + S(37)};
+        switchBox(g, tg, e.enabled);
+        addAct(tg, A_HOSTS_TOGGLE, idx);
+
+        Color mainColor = e.enabled ? kText : kDim;
+        str(g, util::w(e.ip), uiState.fMono, mainColor,
+            RectF((REAL)(card.left + S(68)), (REAL)ry, (REAL)S(136), (REAL)rowH));
+        str(g, joinHostNames(e.names), uiState.fBody, mainColor,
+            RectF((REAL)(card.left + S(214)), (REAL)ry, (REAL)namesW, (REAL)rowH));
+        if (!e.comment.empty())
+            str(g, L"# " + util::w(e.comment), uiState.fTiny, kDim,
+                RectF((REAL)commentX, (REAL)ry, (REAL)S(156), (REAL)rowH));
+
+        RECT ed{card.right - S(104), ry + S(14), card.right - S(52), ry + S(38)};
+        str(g, L"编辑", uiState.fTiny, kMuted,
+            RectF((REAL)ed.left, (REAL)ed.top, (REAL)(ed.right - ed.left), (REAL)(ed.bottom - ed.top)),
+            StringAlignmentCenter);
+        addAct(ed, A_HOSTS_EDIT, idx);
+        RECT del{card.right - S(40), ry + S(12), card.right - S(18), ry + S(40)};
+        str(g, L"×", uiState.fH2, kDim,
+            RectF((REAL)del.left, (REAL)del.top, (REAL)(del.right - del.left), (REAL)(del.bottom - del.top)),
+            StringAlignmentCenter);
+        addAct(del, A_HOSTS_DEL, idx);
+    }
+
+    if (!H.readable) {
+        std::wstring err = H.error.empty() ? L"无法读取 hosts 文件" : util::w(H.error);
+        str(g, L"读取失败：" + err, uiState.fSmall, kRed,
+            RectF((REAL)(card.left + S(18)), (REAL)(listTop + S(24)),
+                  (REAL)(cw - S(36)), (REAL)S(24)));
+        str(g, L"请检查文件权限或编码（不支持 UTF-16），修复后点击「刷新」。", uiState.fTiny, kDim,
+            RectF((REAL)(card.left + S(18)), (REAL)(listTop + S(50)),
+                  (REAL)(cw - S(36)), (REAL)S(20)));
+    } else if (total == 0) {
+        str(g, L"hosts 文件中还没有可编辑的域名映射。", uiState.fSmall, kMuted,
+            RectF((REAL)(card.left + S(18)), (REAL)(listTop + S(24)),
+                  (REAL)(cw - S(36)), (REAL)S(24)));
+        str(g, L"点击「+ 添加映射」新增一条，例如 10.0.0.5  intranet.example.com", uiState.fTiny, kDim,
+            RectF((REAL)(card.left + S(18)), (REAL)(listTop + S(50)),
+                  (REAL)(cw - S(36)), (REAL)S(20)));
+    } else if (maxScroll > 0) {
+        str(g, L"滚轮查看更多", uiState.fTiny, kDim,
+            RectF((REAL)(card.right - S(140)), (REAL)(card.bottom - S(24)), (REAL)S(124),
+                  (REAL)S(16)),
+            StringAlignmentFar);
+    }
+}
+
 void paintPage(Graphics &g, const RECT &content) {
     switch (uiState.page) {
         case 0: paintOverview(g, content); break;
@@ -3815,6 +4173,7 @@ void paintPage(Graphics &g, const RECT &content) {
         case 6: paintLookup(g, content); break;
         case 7: paintSettings(g, content); break;
         case 8: paintActivity(g, content); break;
+        case 9: paintHosts(g, content); break;
     }
 }
 
@@ -3880,7 +4239,7 @@ void onAction(int kind, int index) {
             break;
         }
         case A_LOG_FILTER:
-            if (index >= 0 && index <= 3) {
+            if (index >= 0 && index <= 4) {
                 uiState.logFilter = index;
                 loadActivityLog();
                 InvalidateRect(uiState.hwnd, nullptr, FALSE);
@@ -3893,6 +4252,79 @@ void onAction(int kind, int index) {
                 InvalidateRect(uiState.hwnd, nullptr, FALSE);
             }
             break;
+        case A_HOSTS_ADD: openHostsDialog(-1); break;
+        case A_HOSTS_EDIT: openHostsDialog(index); break;
+        case A_HOSTS_REFRESH:
+            refreshHosts();
+            toast(L"已刷新 hosts 文件");
+            InvalidateRect(uiState.hwnd, nullptr, FALSE);
+            break;
+        case A_HOSTS_TOGGLE: {
+            if (index < 0 || index >= (int)uiState.hostsInfo.entries.size()) return;
+            hosts::Entry e = uiState.hostsInfo.entries[index];
+            if (!hostsWritableOrPrompt()) return;
+            hosts::Result r = hosts::toggle(e.line, uiState.hostsInfo.rev);
+            if (!r.ok) {
+                showHostsError(r);
+                return;
+            }
+            uiState.hostsInfo = r.info;
+            toast(e.enabled ? L"已停用映射并刷新 DNS 缓存" : L"已启用映射并刷新 DNS 缓存");
+            InvalidateRect(uiState.hwnd, nullptr, FALSE);
+            break;
+        }
+        case A_HOSTS_DEL: {
+            if (index < 0 || index >= (int)uiState.hostsInfo.entries.size()) return;
+            hosts::Entry e = uiState.hostsInfo.entries[index];
+            if (!hostsWritableOrPrompt()) return;
+            std::wstring msg = L"删除这条 hosts 映射？\n" + util::w(e.ip) + L"  " + joinHostNames(e.names);
+            if (MessageBoxW(uiState.hwnd, msg.c_str(), L"DNS Pilot", MB_YESNO | MB_ICONQUESTION) != IDYES)
+                return;
+            hosts::Result r = hosts::remove(e.line, uiState.hostsInfo.rev);
+            if (!r.ok) {
+                showHostsError(r);
+                return;
+            }
+            uiState.hostsInfo = r.info;
+            toast(L"已删除 hosts 映射并刷新 DNS 缓存");
+            InvalidateRect(uiState.hwnd, nullptr, FALSE);
+            break;
+        }
+        case A_HOSTS_RESTORE_BACKUP: {
+            if (!hostsWritableOrPrompt()) return;
+            if (uiState.hostsInfo.lastBackup.empty()) {
+                toast(L"没有可恢复的备份");
+                break;
+            }
+            std::wstring bp = util::w(uiState.hostsInfo.lastBackup);
+            size_t slash = bp.find_last_of(L"\\/");
+            std::wstring bn = slash == std::wstring::npos ? bp : bp.substr(slash + 1);
+            std::wstring msg = L"恢复上次备份？\n当前 hosts 内容会先备份，再还原为：" + bn;
+            if (MessageBoxW(uiState.hwnd, msg.c_str(), L"DNS Pilot", MB_YESNO | MB_ICONQUESTION) != IDYES)
+                return;
+            hosts::Result r = hosts::restoreLast(uiState.hostsInfo.rev);
+            if (!r.ok) {
+                showHostsError(r);
+                return;
+            }
+            uiState.hostsInfo = r.info;
+            toast(L"已恢复上次备份并刷新 DNS 缓存");
+            InvalidateRect(uiState.hwnd, nullptr, FALSE);
+            break;
+        }
+        case A_HOSTS_OPEN_DIR: {
+            std::string path = uiState.hostsInfo.path.empty() ? hosts::defaultPath() : uiState.hostsInfo.path;
+            std::wstring wp = util::w(path);
+            if (util::fileExists(path)) {
+                std::wstring args = L"/select,\"" + wp + L"\"";
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+            } else {
+                size_t slash = wp.find_last_of(L"\\/");
+                std::wstring dir = slash == std::wstring::npos ? L"." : wp.substr(0, slash);
+                ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
         case A_TAKEOVER: applyTakeover(false); break;
         case A_RESTORE: applyTakeover(true); break;
         case A_ELEVATE: elevate(); break;
@@ -4069,6 +4501,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             POINT pt{x, y};
+            if (uiState.scrollDrag) {
+                int trackH = (int)(uiState.scrollTrack.bottom - uiState.scrollTrack.top);
+                int thumbH = (int)(uiState.scrollThumb.bottom - uiState.scrollThumb.top);
+                int travel = std::max(1, trackH - thumbH);
+                int rel = y - (int)uiState.scrollTrack.top - uiState.scrollDragOffset;
+                scrollSettingsTo((int)((int64_t)rel * uiState.settingsMaxScroll / travel));
+                return 0;
+            }
+            bool hoverScroll = false;
+            if (uiState.page == 7 && uiState.settingsMaxScroll > 0)
+                hoverScroll = PtInRect(&uiState.scrollThumb, pt) != 0;
+            if (hoverScroll != uiState.scrollHover) {
+                uiState.scrollHover = hoverScroll;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             int hot = 0;
             if (y < S(kTitleH)) {
                 if (PtInRect(&uiState.btnTheme, pt)) hot = 4;
@@ -4111,14 +4558,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+            // 设置页自绘滚动条：拖动滑块 / 点击轨道翻页
+            if (uiState.page == 7 && uiState.settingsMaxScroll > 0) {
+                if (PtInRect(&uiState.scrollThumb, p)) {
+                    uiState.scrollDrag = true;
+                    uiState.scrollDragOffset = y - (int)uiState.scrollThumb.top;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (PtInRect(&uiState.scrollTrack, p)) {
+                    int viewH = settingsViewportHeight(hwnd);
+                    int dir = (y < (int)uiState.scrollThumb.top) ? -1 : 1;
+                    scrollSettingsTo(uiState.settingsScroll + dir * viewH);
+                    return 0;
+                }
+            }
             for (size_t i = 0; i < uiState.navRects.size(); i++) {
                 if (PtInRect(&uiState.navRects[i], p)) {
                     if (uiState.page != (int)i) {
                         uiState.page = (int)i;
                         uiState.scroll[uiState.page] = 0;
+                        if (uiState.page == 7) uiState.settingsScroll = 0;
+                        uiState.scrollDrag = false;
+                        uiState.scrollHover = false;
                         if (uiState.page == 4) refreshBrowsers();
                         if (uiState.page == 5) uiState.adapters = SystemDns::adapters();
                         if (uiState.page == 8) loadActivityLog();
+                        if (uiState.page == 9) refreshHosts();
+                        updateSettingsScrollState(hwnd);
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                     return 0;
@@ -4132,14 +4600,39 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_LBUTTONUP:
+            if (uiState.scrollDrag) {
+                uiState.scrollDrag = false;
+                ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (uiState.scrollDrag) {
+                uiState.scrollDrag = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            if (uiState.page == 7 && uiState.settingsMaxScroll > 0) {
+                int step = delta > 0 ? -S(60) : S(60);
+                scrollSettingsTo(uiState.settingsScroll + step);
+                return 0;
+            }
             int step = delta > 0 ? -1 : 1;
             int &s = uiState.scroll[uiState.page];
             s = std::max(0, std::min(uiState.maxScroll[uiState.page], s + step));
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        case WM_SIZE:
+            if (wp != SIZE_MINIMIZED) {
+                updateSettingsScrollState(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         case WM_NCCALCSIZE:
             if (wp) {
                 if (IsZoomed(hwnd)) {
@@ -4176,10 +4669,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return HTCLIENT;
         }
-        case WM_GETMINMAXINFO:
-            ((MINMAXINFO *)lp)->ptMinTrackSize.x = S(1120);
-            ((MINMAXINFO *)lp)->ptMinTrackSize.y = S(760);
+        case WM_GETMINMAXINFO: {
+            MINMAXINFO *mmi = (MINMAXINFO *)lp;
+            UINT dpi = GetDpiForWindow(hwnd);
+            if (!dpi) dpi = 96;
+            int minW = MulDiv(1120, (int)dpi, 96);
+            int minH = MulDiv(640, (int)dpi, 96);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                // 最小尺寸不得超过工作区，否则小屏/高缩放时窗口无法完整显示
+                minW = std::min(minW, (int)(mi.rcWork.right - mi.rcWork.left));
+                minH = std::min(minH, (int)(mi.rcWork.bottom - mi.rcWork.top));
+            }
+            mmi->ptMinTrackSize.x = minW;
+            mmi->ptMinTrackSize.y = minH;
             return 0;
+        }
         case WM_QUERYENDSESSION:
             // 系统注销/关机时不再弹“关闭还是最小化”，直接允许结束
             uiState.sessionEnding = true;
@@ -4254,10 +4760,22 @@ int Run(HINSTANCE inst, Context &ctx) {
 
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    int w = 1320, h = 860;
     int workW = work.right - work.left, workH = work.bottom - work.top;
-    if (w > workW - 40) w = workW - 40;
-    if (h > workH - 40) h = workH - 40;
+    if (workW <= 0) workW = 1920;
+    if (workH <= 0) workH = 1080;
+    // 主动式自适应：设计尺寸按系统 DPI 换算，再收缩到当前工作区内
+    UINT sysDpi = 96;
+    if (HDC screen = GetDC(nullptr)) {
+        UINT d = (UINT)GetDeviceCaps(screen, LOGPIXELSX);
+        ReleaseDC(nullptr, screen);
+        if (d) sysDpi = d;
+    }
+    int w = MulDiv(1320, (int)sysDpi, 96);
+    int h = MulDiv(860, (int)sysDpi, 96);
+    int availW = std::max(640, workW - 40);
+    int availH = std::max(480, workH - 40);
+    w = std::min(w, availW);
+    h = std::min(h, availH);
     int x = work.left + (workW - w) / 2;
     int y = work.top + (workH - h) / 2;
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"DNS Pilot",

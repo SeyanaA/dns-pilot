@@ -8,8 +8,10 @@
 - **绑定查询**：选一个正在运行的程序，或输入域名/网址，直接查看它当前生效的规则与 DNS 服务器。
 - **配置搬迁**：设置页可**全量导出**（DNS 配置 + 绑定规则）或**单个导出**（只选一个 DNS 配置），在新机器上一键导入（合并、自动去重与重映射）；导入窗口支持把 JSON 文件直接拖入。
 - **开机自动接管**：设置页可开启「开机自启动」（登录时以最高权限运行的计划任务）与「启动时自动接管系统 DNS」；登录后自动运行并接管，窗口最小化到任务栏，不打开浏览器面板。
-- **活动日志（保存 7 天）**：记录启动/退出、设置与规则变更、接管、浏览器绑定、每个代理连接（进程、目标、配置、上游、结果、耗时）与 DNS 异常；每天一个 `logs\activity-YYYY-MM-DD.log`，自动保留 7 天；桌面「活动日志」页可按类别（代理/DNS/异常）与级别（信息/警告/错误）组合筛选，停留时自动刷新；「导出日志」一键把诊断信息与最近 7 天日志打包成 ZIP 放到桌面。
+- **活动日志（保存 7 天）**：记录启动/退出、设置与规则变更、接管、浏览器绑定、HOSTS 修改、每个代理连接（进程、目标、配置、上游、结果、耗时）与 DNS 异常；每天一个 `logs\activity-YYYY-MM-DD.log`，自动保留 7 天；桌面「活动日志」页可按类别（代理/DNS/HOSTS/异常）与级别（信息/警告/错误）组合筛选，停留时自动刷新；「导出日志」一键把诊断信息与最近 7 天日志打包成 ZIP 放到桌面。
 - **内外网混合 DNS**：内网 DNS 只应答内网域名、公共域名超时时，按配置顺序先问内网；250ms 无有效响应自动并行询问下一台，内网与公共域名都能快速解析，且不会因为一次公共域名超时把后续内网域名发给公共 DNS。应用规则绑定的 DNS 全部失效时回退默认配置；域名规则不回退，避免内网域名解析到公共地址。
+- **自适应窗口与设置页滚动**：exe 声明系统 DPI 感知（避免 125%/150% 下被系统位图拉伸），窗口按系统 DPI 换算并限制在当前工作区内；设置页内容超出可视区域时，右侧显示可拖动滚动条（也支持滚轮和点击轨道翻页），高缩放或小屏下也能访问底部的导出/导入/退出按钮。
+- **HOSTS 文件管理**：侧边栏新增「HOSTS 文件」页（Web 面板同步增加标签页），可视化查看/添加/编辑/删除/启停 Windows hosts 文件中的域名 → IP 映射；保留注释、空行与无法识别的行，每次写入前自动备份并原子替换，保存后刷新系统 DNS 缓存；支持恢复上次备份与外部修改冲突检测。hosts 映射优先于 DNS Pilot 规则。
 
 ![总览（浅色）](docs/screenshots/native-overview-light.png)
 
@@ -45,8 +47,9 @@ run.cmd
 | 浏览器绑定 | 直接修改浏览器配置文件夹中的安全 DNS（DoH），按浏览器 profile 单独绑定 |
 | 系统接管 | 接管/恢复系统 DNS、提权重启、网卡 DNS 现状 |
 | 绑定查询 | 选择运行中的程序或输入域名/网址，查看当前生效的规则、DNS 配置、服务器与策略（只读） |
-| 设置 | 默认配置、缓存/TTL/超时、代理开关与端口、退出恢复、桌面窗口、开机自启动、启动时自动接管、界面主题、配置全量/单个导出、导入（导入弹窗支持拖入文件） |
+| 设置 | 默认配置、缓存/TTL/超时、代理开关与端口、退出恢复、桌面窗口、开机自启动、启动时自动接管、界面主题、配置全量/单个导出、导入（导入弹窗支持拖入文件）；高 DPI/小屏自适应，内容超出时右侧有可拖动滚动条 |
 | 活动日志 | 最近 7 天的启动、改动、代理连接与 DNS 异常；类别 + 级别组合筛选、自动刷新、打开日志目录、一键导出诊断 ZIP（只读） |
+| HOSTS 文件 | 查看/修改 Windows hosts 映射：添加、编辑、启停、删除、恢复上次备份、打开位置；需管理员权限（普通用户只读） |
 
 > 侧边栏底部固定显示「面板 127.0.0.1:8765」，点击即可用默认浏览器打开 Web 面板；exe、安装包与快捷方式都带 DNS Pilot 品牌图标。
 
@@ -148,6 +151,7 @@ dnspilot.exe [选项]
 - 逐网卡保存原 DNS（静态/DHCP），退出或手动恢复；`--restore` 可在异常退出后恢复。
 - 已接管或 IPv4 DNS 已指向 `127.0.0.1` 时拒绝重复接管，避免把环回地址写进备份；恢复时绝不写回 `127.0.0.1`/`::1`。备份无效时用当前系统 DNS 兜底，部分失败保留备份以便重试。
 - 浏览器配置修改只替换目标字段、先备份、原子写入。
+- HOSTS 修改需要管理员权限（测试可用 `DNSPILOT_HOSTS_PATH` 覆盖路径）；每次写入前备份到 `%APPDATA%\DNSPilot\hosts-backups\`（最近 20 份时间戳备份 + 初始备份 `hosts.original.bak`），同目录临时文件原子替换，修改后刷新系统 DNS 缓存；hosts 映射优先于本程序 DNS 规则。
 - 不修改系统文件、不装服务/驱动、不注入进程、不记录凭据。
 
 ## 构建
@@ -171,7 +175,7 @@ build.cmd
 build_installer.cmd
 ```
 
-产物：`dist\DNS-Pilot-Setup-1.1.8.exe`（约 650 KB）。
+产物：`dist\DNS-Pilot-Setup-1.2.1.exe`（约 650 KB）。
 
 安装程序行为：
 
@@ -198,6 +202,7 @@ dns-pilot/
     process_picker.*   # OBS 式进程选择器
     ui_chart.*         # 原生图表控件
     browsers.*         # Chrome/Edge/Firefox 配置文件夹 DNS 绑定
+    hosts.*            # HOSTS 文件解析、增删改、启停、备份与恢复
     model.* dns.* proc.* stats.* engine.* proxy.* systemdns.* httpd.*
     json.h util.h main.cpp
   web/index.html       # 可选 Web 面板（嵌入口）
@@ -215,6 +220,8 @@ node tests\connecttest.cjs example.com 443 8899
 node tests\load.cjs 100 5455
 python -m ziglang c++ -std=c++17 -O2 tests\browsers_test.cpp src\browsers.cpp -o build\browsers_test.exe -lshlwapi -lole32 -luser32 -ladvapi32 -static
 build\browsers_test.exe        :: 浏览器配置绑定（88 项断言）
+python -m ziglang c++ -std=c++17 -O2 -Wall -Wextra tests\hosts_test.cpp src\hosts.cpp src\systemdns.cpp src\activity.cpp src\model.cpp -o build\hosts_test.exe -lws2_32 -liphlpapi -ladvapi32 -lshell32 -static
+build\hosts_test.exe           :: HOSTS 文件解析/改写/备份/冲突（80 项断言）
 ```
 
 已实测：
@@ -225,6 +232,7 @@ build\browsers_test.exe        :: 浏览器配置绑定（88 项断言）
 - 代理：SOCKS5 / HTTP CONNECT 均可访问 HTTPS，事件显示真实客户端进程。
 - 并发：100 个并发 UDP 查询 100/100 返回。
 - 浏览器配置：Chrome `Preferences` 精确替换 `dns_over_https` 且区间外字节不变；Firefox TRR 写入；备份/关闭状态/路径穿越均覆盖（88/88 PASS）。
+- HOSTS 文件：解析含 BOM/混合行尾/注释/停用标记/无效行的样例；添加/编辑/删除/启停仅改写目标行，其余字节与行尾保留；重复主机名/非法 IP/非法主机名/换行备注被拒绝；旧 `rev` 与外部修改返回 409；只读与 UTF-16 拒绝写入；备份轮换保留 20 份且 `hosts.original.bak` 不轮换；恢复上次备份精确还原（80/80 PASS）。原生界面与 Web 面板均实测添加/编辑/停用/删除/恢复，活动日志 `HOSTS` 类别与筛选正常。
 - 桌面界面：OBS 式进程选择器可搜索/双击选中并回填；规则保存、DNS 配置新增、浏览器绑定、设置页均通过实际点击验证。
 - 主题：原生界面与 Web 面板均支持浅色/深色并即时切换；原生主题写入 `ui.theme` 后重启保持，Web 面板偏好存 `localStorage`。
 - 绑定查询：选择运行中的 `dnspilot.exe` 命中应用规则并显示 Cloudflare / `1.1.1.1, 1.0.0.1`；输入 `https://www.netflix.com/title/1` 自动识别主机名并命中域名规则 `netflix.com`（阿里云 / `223.5.5.5, 223.6.6.6`）；未命中时显示默认配置与系统 DNS；查询前后配置文件哈希不变。
@@ -240,6 +248,7 @@ build\browsers_test.exe        :: 浏览器配置绑定（88 项断言）
 - HTTP 代理只实现 `CONNECT`（HTTPS）；明文 HTTP 请用 SOCKS5。
 - 进程选择器的滚动条为自绘，非系统辅助功能控件。
 - 接管/恢复已在管理员实例验证；UAC 提权弹窗本身需要人工确认。
+- HOSTS 修改需要管理员权限；不支持通配符与 UTF-16 编码的 hosts 文件；hosts 映射优先于 Windows DNS 解析，会覆盖本程序的域名/应用规则。
 
 ## 规格
 

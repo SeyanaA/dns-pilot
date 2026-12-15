@@ -26,6 +26,15 @@ curl -X POST -H "Content-Type: application/json" -H "X-DNSPilot: 1" ^
 | `node connecttest.cjs example.com 443 8899` | HTTP CONNECT 隧道内做真实 TLS 握手并 GET | `CONNECT resp: HTTP/1.1 200`、`TLS OK`、`HTTP: HTTP/1.1 200` |
 | `node load.cjs 100 5451` | 100 个并发 UDP 查询 | `{"sent":100,"received":100,...}`，退出码 0 |
 
+## HOSTS 模块单元测试（自包含控制台程序，使用临时文件覆盖系统 hosts）
+
+```bat
+python -m ziglang c++ -std=c++17 -O2 -Wall -Wextra tests\hosts_test.cpp src\hosts.cpp src\systemdns.cpp src\activity.cpp src\model.cpp -o build\hosts_test.exe -lws2_32 -liphlpapi -ladvapi32 -lshell32 -static
+build\hosts_test.exe
+```
+
+测试通过 `DNSPILOT_HOSTS_PATH` / `DNSPILOT_HOSTS_BACKUP_DIR` 指向临时目录，不修改真实系统 hosts。
+
 ## 代理测试（curl）
 
 ```bat

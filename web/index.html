@@ -369,6 +369,7 @@
     <button class="tab-btn" data-tab="dns">DNS 服务器</button>
     <button class="tab-btn" data-tab="takeover">系统接管</button>
     <button class="tab-btn" data-tab="settings">设置</button>
+    <button class="tab-btn" data-tab="hosts">HOSTS 文件</button>
   </nav>
 
   <section class="tab-panel active" id="tab-rules">
@@ -577,6 +578,43 @@
       </div>
     </div>
   </section>
+
+  <section class="tab-panel" id="tab-hosts">
+    <div class="card">
+      <div class="card-head">
+        <h2>HOSTS 文件</h2>
+        <span class="muted" id="hostsMeta">正在读取…</span>
+      </div>
+      <div class="banner" id="hostsBanner" style="margin:0 14px 12px">
+        <div class="big">◎</div>
+        <div>
+          <h3 id="hostsStatus">正在读取 hosts 文件…</h3>
+          <p class="mono" id="hostsPath" style="word-break:break-all">—</p>
+          <p id="hostsHint">hosts 条目优先于 DNS 解析；保存后会自动刷新系统 DNS 缓存。修改 hosts 需要管理员权限。</p>
+        </div>
+      </div>
+      <div class="actions" style="margin:0; padding:0 14px 12px">
+        <button class="btn sm" id="hostsRefreshBtn">刷新</button>
+        <button class="btn sm" id="hostsRestoreBtn" disabled>恢复上次备份</button>
+        <button class="btn primary sm" id="hostsElevateBtn" style="display:none">以管理员身份重启</button>
+        <span class="muted" id="hostsBackupHint" style="font-size:11.5px; align-self:center"></span>
+      </div>
+      <div class="table-wrap" style="max-height:360px">
+        <table>
+          <thead><tr><th style="width:64px">启用</th><th style="width:170px">IP 地址</th><th>主机名</th><th style="width:180px">备注</th><th style="width:100px">操作</th></tr></thead>
+          <tbody id="hostsBody"><tr><td colspan="5"><div class="empty">正在读取…</div></td></tr></tbody>
+        </table>
+      </div>
+      <div class="form-row">
+        <input type="text" id="hostIp" style="width:180px" placeholder="IP，如 10.0.0.5 或 ::1" />
+        <input type="text" id="hostNames" class="grow" placeholder="主机名，多个用空格或逗号分隔" />
+        <input type="text" id="hostComment" class="grow" placeholder="备注（可选）" />
+        <button class="btn primary sm" id="hostSaveBtn">添加映射</button>
+        <button class="btn ghost sm" id="hostCancelEditBtn" style="display:none">取消编辑</button>
+      </div>
+      <div class="hint" style="padding:10px 14px 14px">保存后自动写入 hosts 并刷新系统 DNS 缓存；每次写入前会备份当前内容。注释与无法识别的行会原样保留。</div>
+    </div>
+  </section>
 </main>
 
 <footer>
@@ -598,6 +636,9 @@ let lastUpdate = 0;
 let pollTimer = null;
 let tab = 'rules';
 let profileSignature = '';
+let hostsData = null;
+let hostsEditLine = null;
+let hostsEditSnapshot = '';
 const THEME_KEY = 'dnspilot.theme';
 let themeFromState = false;
 
@@ -914,6 +955,84 @@ function renderHints(){
 }
 
 let settingsReady = false;
+
+function resetHostForm(){
+  hostsEditLine = null;
+  hostsEditSnapshot = '';
+  const ip = $('#hostIp'), names = $('#hostNames'), comment = $('#hostComment');
+  if (ip) ip.value = '';
+  if (names) names.value = '';
+  if (comment) comment.value = '';
+  const cancel = $('#hostCancelEditBtn'), save = $('#hostSaveBtn');
+  if (cancel) cancel.style.display = 'none';
+  if (save) save.textContent = '添加映射';
+}
+
+function renderHosts(){
+  const d = hostsData;
+  if (!d) return;
+  const entries = d.entries || [];
+  const enabledCount = entries.filter(e => e.enabled).length;
+  const disabledCount = entries.length - enabledCount;
+  $('#hostsPath').textContent = d.path || '—';
+  let meta = `共 ${entries.length} 条映射 · 启用 ${enabledCount} · 停用 ${disabledCount}`;
+  if (d.invalidLines && d.invalidLines.length) meta += ` · 另有 ${d.invalidLines.length} 行无法识别（原样保留）`;
+  if (d.backups && d.backups.length) meta += ` · 备份 ${d.backups.length} 份`;
+  $('#hostsMeta').textContent = meta;
+  const banner = $('#hostsBanner');
+  if (!d.readable){
+    banner.className = 'banner warn';
+    $('#hostsStatus').textContent = '无法读取 hosts 文件';
+    $('#hostsHint').textContent = d.error || '请检查文件权限或编码（不支持 UTF-16）。';
+  } else if (d.writable){
+    banner.className = 'banner ok';
+    $('#hostsStatus').textContent = d.admin ? '管理员 · 可写' : '测试路径 · 可写';
+    $('#hostsHint').textContent = 'hosts 条目优先于 DNS 解析；保存后会自动刷新系统 DNS 缓存。';
+  } else {
+    banner.className = 'banner warn';
+    $('#hostsStatus').textContent = d.readonly ? 'hosts 文件为只读属性' : '普通用户 · 只读（修改需要管理员权限）';
+    $('#hostsHint').textContent = d.readonly ? '请先取消 hosts 文件的只读属性。' : '点击“以管理员身份重启”，在 UAC 确认后即可修改 hosts。';
+  }
+  $('#hostsElevateBtn').style.display = d.admin ? 'none' : '';
+  $('#hostsRestoreBtn').disabled = !d.lastBackup || !d.writable;
+  const lastBk = d.lastBackup ? String(d.lastBackup).split(/[\\/]/).pop() : '';
+  $('#hostsBackupHint').textContent = lastBk ? ('最近备份：' + lastBk) : (d.readable ? '尚无备份' : '');
+  const body = $('#hostsBody');
+  if (!d.readable){
+    body.innerHTML = `<tr><td colspan="5"><div class="empty">${esc(d.error || '无法读取 hosts 文件')}</div></td></tr>`;
+  } else if (!entries.length){
+    body.innerHTML = '<tr><td colspan="5"><div class="empty">hosts 文件中还没有可编辑的域名映射。在下方填写 IP 与主机名添加一条。</div></td></tr>';
+  } else {
+    body.innerHTML = entries.map(e => {
+      const names = (e.names || []).map(n => `<span class="chip" style="margin:1px 2px">${esc(n)}</span>`).join(' ');
+      return `<tr>
+        <td><button class="switch ${e.enabled ? 'on' : ''}" data-action="toggle-host" data-line="${e.line}" title="启用/停用"></button></td>
+        <td class="mono">${esc(e.ip)}</td>
+        <td class="${e.enabled ? '' : 'muted'}">${names}</td>
+        <td class="muted">${esc(e.comment || '')}</td>
+        <td><button data-action="edit-host" data-line="${e.line}" style="border:0;background:none;color:var(--cyan);cursor:pointer;padding:4px 6px;font-size:12px">编辑</button><button class="icon-btn" data-action="del-host" data-line="${e.line}" title="删除">×</button></td>
+      </tr>`;
+    }).join('');
+  }
+  $('#hostCancelEditBtn').style.display = hostsEditLine === null ? 'none' : '';
+  $('#hostSaveBtn').textContent = hostsEditLine === null ? '添加映射' : '保存修改';
+}
+
+async function loadHosts(){
+  try {
+    const d = await api('/api/hosts');
+    if (d.ok === false) throw new Error(d.error || '读取失败');
+    hostsData = d;
+    if (hostsEditLine !== null){
+      const cur = (d.entries || []).find(e => e.line === hostsEditLine);
+      if (!cur || JSON.stringify(cur) !== hostsEditSnapshot) resetHostForm();
+    }
+    renderHosts();
+  } catch(e){
+    toast('读取 hosts 失败', e.message, 'err');
+  }
+}
+
 function fillSettings(){
   const c = state.config;
   if (!settingsReady || document.activeElement.tagName !== 'INPUT'){
@@ -996,6 +1115,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + tab));
     if (tab === 'dns') { syncProfileSelects(); }
+    if (tab === 'hosts') { loadHosts(); }
   });
 });
 
@@ -1044,8 +1164,35 @@ document.addEventListener('click', async (ev) => {
       if (!r.ok) throw new Error(r.error || '操作失败');
       toast('DNS 配置已删除');
       await refresh();
+    } else if (action === 'toggle-host' || action === 'del-host'){
+      if (!hostsData) return;
+      const line = Number(el.dataset.line);
+      const op = action === 'toggle-host' ? 'toggle' : 'delete';
+      if (op === 'delete' && !confirm('确认删除这条 hosts 映射？')) return;
+      const r = await api('/api/hosts', {method:'POST', body: JSON.stringify({op, line, rev: hostsData.rev})});
+      if (!r.ok) throw new Error(r.error || '操作失败');
+      hostsData = r;
+      if (hostsEditLine === line && op === 'delete') resetHostForm();
+      renderHosts();
+      toast(op === 'toggle' ? 'hosts 映射状态已更新' : 'hosts 映射已删除', '已刷新系统 DNS 缓存');
+    } else if (action === 'edit-host'){
+      if (!hostsData) return;
+      const line = Number(el.dataset.line);
+      const e = (hostsData.entries || []).find(x => x.line === line);
+      if (!e) return;
+      $('#hostIp').value = e.ip || '';
+      $('#hostNames').value = (e.names || []).join(' ');
+      $('#hostComment').value = e.comment || '';
+      hostsEditLine = line;
+      hostsEditSnapshot = JSON.stringify(e);
+      renderHosts();
+      $('#hostIp').focus();
+      $('#hostIp').scrollIntoView({block:'nearest', behavior:'smooth'});
     }
-  } catch(e){ toast('操作失败', e.message, 'err'); }
+  } catch(e){
+    toast('操作失败', e.message, 'err');
+    if (action && action.endsWith('-host')) await loadHosts();
+  }
 });
 
 $('#addAppBtn').addEventListener('click', async () => {
@@ -1188,6 +1335,64 @@ document.querySelectorAll('.switch').forEach(sw => {
     const labels = {setCache:'#setCacheLabel', setRestore:'#setRestoreLabel', setBrowser:'#setBrowserLabel', setNative:'#setNativeLabel', setProxy:'#setProxyLabel'};
     setSwitch('#' + sw.id, !on, labels[sw.id] || null);
   });
+});
+
+$('#hostsRefreshBtn').addEventListener('click', async () => {
+  resetHostForm();
+  await loadHosts();
+  toast('hosts 已刷新');
+});
+
+$('#hostsElevateBtn').addEventListener('click', () => {
+  const btn = $('#elevateBtn');
+  if (btn) btn.click();
+});
+
+$('#hostCancelEditBtn').addEventListener('click', () => {
+  resetHostForm();
+  if (hostsData) renderHosts();
+});
+
+$('#hostsRestoreBtn').addEventListener('click', async () => {
+  if (!hostsData || !hostsData.lastBackup) return toast('没有可恢复的备份', '', 'err');
+  const name = String(hostsData.lastBackup).split(/[\\/]/).pop();
+  if (!confirm('恢复上次备份？\n当前 hosts 内容会先备份，再还原为：' + name)) return;
+  try {
+    const r = await api('/api/hosts', {method:'POST', body: JSON.stringify({op:'restore', rev: hostsData.rev})});
+    if (!r.ok) throw new Error(r.error || '恢复失败');
+    hostsData = r;
+    resetHostForm();
+    renderHosts();
+    toast('hosts 已恢复上次备份', '已刷新系统 DNS 缓存');
+  } catch(e){
+    toast('恢复失败', e.message, 'err');
+    await loadHosts();
+  }
+});
+
+$('#hostSaveBtn').addEventListener('click', async () => {
+  if (!hostsData) return;
+  const ip = $('#hostIp').value.trim();
+  const names = $('#hostNames').value.trim();
+  const comment = $('#hostComment').value.trim();
+  if (!ip) return toast('请输入 IP 地址', '例如 10.0.0.5 或 ::1', 'err');
+  if (!names) return toast('请输入主机名', '多个用空格或逗号分隔', 'err');
+  const editing = hostsEditLine !== null;
+  const body = editing
+    ? {op:'update', line: hostsEditLine, ip, names, comment, rev: hostsData.rev}
+    : {op:'add', ip, names, comment, rev: hostsData.rev};
+  try {
+    const r = await api('/api/hosts', {method:'POST', body: JSON.stringify(body)});
+    if (!r.ok) throw new Error(r.error || '保存失败');
+    hostsData = r;
+    resetHostForm();
+    renderHosts();
+    toast(editing ? 'hosts 映射已更新' : 'hosts 映射已添加', '已刷新系统 DNS 缓存');
+  } catch(e){
+    toast(editing ? '保存失败' : '添加失败', e.message, 'err');
+    await loadHosts();
+    if (editing && /外部修改|刷新|不存在/.test(e.message || '')) resetHostForm();
+  }
 });
 
 initTheme();

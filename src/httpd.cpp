@@ -6,6 +6,7 @@
 
 #include "browsers.h"
 #include "activity.h"
+#include "hosts.h"
 #include "web_asset.h"
 
 static bool hSendAll(SOCKET s, const void *data, size_t len) {
@@ -68,6 +69,7 @@ static const char *reasonPhrase(int status) {
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
         case 413: return "Payload Too Large";
         case 500: return "Internal Server Error";
         default: return "OK";
@@ -94,6 +96,54 @@ static js::Value okJson() {
     auto v = js::Value::objV();
     v["ok"] = js::Value::boolV(true);
     return v;
+}
+
+static js::Value hostsJson(const hosts::Info &info) {
+    auto v = okJson();
+    v["path"] = js::Value::strV(info.path);
+    v["exists"] = js::Value::boolV(info.exists);
+    v["readable"] = js::Value::boolV(info.readable);
+    v["writable"] = js::Value::boolV(info.writable);
+    v["admin"] = js::Value::boolV(info.admin);
+    v["readonly"] = js::Value::boolV(info.readonly);
+    v["rev"] = js::Value::strV(info.rev);
+    v["error"] = js::Value::strV(info.error);
+    js::Value entries = js::Value::arrV();
+    for (auto &e : info.entries) {
+        auto o = js::Value::objV();
+        o["line"] = js::Value::numV(e.line);
+        o["ip"] = js::Value::strV(e.ip);
+        js::Value names = js::Value::arrV();
+        for (auto &n : e.names) names.arr.push_back(js::Value::strV(n));
+        o["names"] = names;
+        o["comment"] = js::Value::strV(e.comment);
+        o["enabled"] = js::Value::boolV(e.enabled);
+        entries.arr.push_back(o);
+    }
+    v["entries"] = entries;
+    js::Value inv = js::Value::arrV();
+    for (int line : info.invalidLines) inv.arr.push_back(js::Value::numV(line));
+    v["invalidLines"] = inv;
+    js::Value bks = js::Value::arrV();
+    for (auto &b : info.backups) bks.arr.push_back(js::Value::strV(b));
+    v["backups"] = bks;
+    v["lastBackup"] = js::Value::strV(info.lastBackup);
+    return v;
+}
+
+static std::string jsonStringList(const js::Value *v) {
+    if (!v) return "";
+    if (v->isStr()) return v->str;
+    if (v->isArr()) {
+        std::string out;
+        for (auto &x : v->arr) {
+            if (!x.isStr()) continue;
+            if (!out.empty()) out += ' ';
+            out += x.str;
+        }
+        return out;
+    }
+    return "";
 }
 
 static bool profileExists(Config &c, const std::string &id) {
@@ -729,6 +779,46 @@ std::string Httpd::route(const std::string &method, const std::string &path,
         engine_.flushCache();
         status = 200;
         return okJson().dump();
+    }
+
+    if (method == "GET" && path == "/api/hosts") {
+        status = 200;
+        return hostsJson(hosts::inspect()).dump();
+    }
+
+    if (method == "POST" && path == "/api/hosts") {
+        js::Value b;
+        std::string perr;
+        if (!js::Value::parse(body, b, perr)) {
+            status = 400;
+            return errJson("JSON 无效：" + perr).dump();
+        }
+        std::string op = b.s("op");
+        std::string rev = util::trim(b.s("rev"));
+        const js::Value *nv = b.get("names");
+        if (!nv) nv = b.get("hosts");
+        std::string namesText = jsonStringList(nv);
+        hosts::Result r;
+        if (op == "add") {
+            r = hosts::add(b.s("ip"), namesText, b.s("comment"), rev);
+        } else if (op == "update") {
+            r = hosts::update((int)b.n("line", -1), b.s("ip"), namesText, b.s("comment"), rev);
+        } else if (op == "delete") {
+            r = hosts::remove((int)b.n("line", -1), rev);
+        } else if (op == "toggle") {
+            r = hosts::toggle((int)b.n("line", -1), rev);
+        } else if (op == "restore") {
+            r = hosts::restoreLast(rev);
+        } else {
+            status = 400;
+            return errJson("未知操作").dump();
+        }
+        if (!r.ok) {
+            status = r.status;
+            return errJson(r.error).dump();
+        }
+        status = 200;
+        return hostsJson(r.info).dump();
     }
 
     status = 404;
